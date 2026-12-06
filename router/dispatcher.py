@@ -137,7 +137,10 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
 async def process_update(update: dict, host_url: str):
     try:
         if "inline_query" in update:
-            await inspector.handle_inline_query(update["inline_query"])
+            iq = update["inline_query"]
+            if iq.get("from", {}).get("id"):
+                asyncio.create_task(database.save_registered_user(iq["from"]))
+            await inspector.handle_inline_query(iq)
             return
 
         if "callback_query" in update:
@@ -151,7 +154,7 @@ async def process_update(update: dict, host_url: str):
             data = cq.get("data", "")
 
             if user_id:
-                asyncio.create_task(database.save_user(user))
+                asyncio.create_task(database.save_registered_user(user))
 
             if data == "close_msg" and chat_id:
                 await answer_callback_query(cq["id"], "", show_alert=False)
@@ -258,7 +261,7 @@ async def process_update(update: dict, host_url: str):
         sender = msg.get("from", {})
         user_id = sender.get("id")
         if user_id:
-            asyncio.create_task(database.save_user(sender))
+            asyncio.create_task(database.save_registered_user(sender))
         if msg.get("reply_to_message") and msg["reply_to_message"].get("from"):
             asyncio.create_task(database.save_user(msg["reply_to_message"]["from"]))
 
