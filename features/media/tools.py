@@ -54,7 +54,7 @@ FONT_MAPS = {
     ),
     "Bold Italic": (
         "𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁",
-        "𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛",
+        "𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳",
         DIGITS,
     ),
     "Monospace": (
@@ -273,6 +273,29 @@ async def handle_unshorten(chat_id: int, msg_id: int, text: str) -> bool:
 
 
 async def handle_st_png_callback(cq: dict, chat_id: int, msg_id: int, data: str) -> bool:
+    if data.startswith("img_stk:"):
+        payload_id = data.split(":", 1)[1]
+        media_item = await database.get_media(payload_id)
+        if not media_item or not media_item.get("fileId"):
+            await answer_callback_query(cq["id"], "❌ Photo expired", show_alert=True)
+            return True
+        await answer_callback_query(cq["id"], "🎭 Creating sticker...", show_alert=False)
+        await send_chat_action(chat_id, "choose_sticker")
+        raw = await download_tg_file_bytes(media_item["fileId"])
+        if raw:
+            webp_bytes = await asyncio.to_thread(photo_to_sticker_bytes, raw)
+            await send_file_bytes(
+                "sendSticker",
+                "sticker",
+                chat_id,
+                webp_bytes,
+                "sticker.webp",
+                "image/webp",
+                reply_to_message_id=msg_id,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            )
+        return True
+
     if not data.startswith("st_png:"):
         return False
     payload_id = data.split(":", 1)[1]
@@ -315,34 +338,10 @@ async def handle_st_png_callback(cq: dict, chat_id: int, msg_id: int, data: str)
 
 
 async def send_tools_hub(chat_id: int, msg_id: int = None):
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "🤖 Synva AI", "callback_data": "hub_go:ai", "style": "primary"},
-                {"text": "🎙️ Synva Voice", "callback_data": "hub_go:tts", "style": "primary"},
-            ],
-            [
-                {"text": "🌐 Translator", "callback_data": "hub_go:tr", "style": "primary"},
-                {"text": "🎞️ HD GIF", "callback_data": "hub_go:gif", "style": "primary"},
-            ],
-            [
-                {"text": "📄 Photo to PDF", "callback_data": "hub_go:pdf", "style": "success"},
-                {"text": "👤 User Lookup", "callback_data": "hub_go:user", "style": "success"},
-            ],
-            [
-                {"text": "💬 Chat Lookup", "callback_data": "hub_go:chat", "style": "success"},
-                {"text": "🆔 My Profile", "callback_data": "hub_go:my", "style": "success"},
-            ],
-            [
-                {"text": "📊 Live Stats", "callback_data": "hub_go:stat", "style": "primary"},
-                {"text": "🛡️ Support", "callback_data": "hub_go:sup", "style": "primary"},
-            ],
-            [config.CLOSE_BUTTON],
-        ]
-    }
+    text, kb = config.get_hub_page(1)
     await send_message(
         chat_id,
-        config.STRINGS["tools_hub"],
+        text,
         parse_mode="HTML",
         reply_markup=kb,
         reply_to_message_id=msg_id,
