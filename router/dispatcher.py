@@ -3,14 +3,14 @@ import logging
 import re
 
 from core import config, database, mode_manager
-from core.telegram_api import answer_callback_query, delete_message, send_message
+from core.telegram_api import answer_callback_query, delete_message, edit_message_text, send_message
 from features.admin import panel as admin_panel
 from features.ai import chat as ai_chat
 from features.ai import gif as ai_gif
 from features.ai import translator as ai_tr
 from features.ai import voice as ai_voice
 from features.inspector import lookup as inspector
-from features.media import downloader, pdf_maker, tools
+from features.media import audio_studio, downloader, image_studio, pdf_maker, tools
 from features.vault import manager as vault_mgr
 from security import guard
 from security.sanitizer import redact_secret
@@ -18,32 +18,18 @@ from security.sanitizer import redact_secret
 logger = logging.getLogger("synva")
 
 
-def _welcome_markup() -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🤖 Synva AI", "callback_data": "hub_go:ai", "style": "primary"},
-                {"text": "🎙️ Synva Voice", "callback_data": "hub_go:tts", "style": "primary"},
-            ],
-            [
-                {"text": "🌐 Translator", "callback_data": "hub_go:tr", "style": "primary"},
-                {"text": "🎞️ HD GIF", "callback_data": "hub_go:gif", "style": "primary"},
-            ],
-            [
-                {"text": "📄 Photo to PDF", "callback_data": "hub_go:pdf", "style": "success"},
-                {"text": "🧰 More Tools", "callback_data": "hub_go:tools", "style": "success"},
-            ],
-            [
-                {"text": "💡 Help", "callback_data": "hub_go:help", "style": "primary"},
-                config.CLOSE_BUTTON,
-            ],
-        ]
-    }
-
-
 async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: str, user: dict, user_id: int, data: str) -> bool:
+    if data.startswith("hub_page:"):
+        page_str = data.split(":", 1)[1]
+        page = int(page_str) if page_str.isdigit() else 0
+        await answer_callback_query(cq["id"], "", show_alert=False)
+        text, kb = config.get_hub_page(page, user.get("first_name", "User"))
+        await edit_message_text(chat_id, msg_id, text, parse_mode="HTML", reply_markup=kb)
+        return True
+
     if not data.startswith("hub_go:"):
         return False
+
     action = data.split(":", 1)[1]
     if not await guard.verify_membership(user_id):
         await answer_callback_query(cq["id"], "❌ Join our channel first!", show_alert=True)
@@ -51,7 +37,9 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
         return True
 
     await answer_callback_query(cq["id"], "", show_alert=False)
-    if action == "ai":
+    if action == "my":
+        await inspector.handle_my_command(chat_id, msg_id, user)
+    elif action == "ai":
         await ai_chat.start_ai_chat(chat_id, msg_id, user_id)
     elif action == "tts":
         await ai_voice.start_tts_studio(chat_id, msg_id, user_id)
@@ -61,6 +49,34 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
         await ai_gif.start_gif_studio(chat_id, msg_id, user_id)
     elif action == "pdf":
         await pdf_maker.start_pdf_mode(chat_id, msg_id, user_id)
+    elif action == "img":
+        await image_studio.start_image_studio(chat_id, msg_id, user_id)
+    elif action == "av":
+        await audio_studio.start_audio_studio(chat_id, msg_id, user_id)
+    elif action == "yt":
+        await downloader.handle_yt_command(chat_id, msg_id, "")
+    elif action == "dl":
+        await send_message(
+            chat_id,
+            "<blockquote>📥 <b>Social Video Downloader</b></blockquote>\n<blockquote>Send <code>/dl &lt;video_url&gt;</code> or paste any TikTok, Instagram, Facebook, X, or YouTube link directly!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+    elif action == "tiktok":
+        await send_message(
+            chat_id,
+            "<blockquote>🎵 Send me a TikTok video or slideshow link 🔗</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+    elif action == "sticker":
+        await tools.handle_sticker_command(chat_id, {"message_id": msg_id})
+    elif action == "qr":
+        await tools.handle_qr_command(chat_id, {"message_id": msg_id}, "/qr")
+    elif action == "font":
+        await tools.handle_font_command(chat_id, msg_id, "/font")
     elif action == "tools":
         await tools.send_tools_hub(chat_id, msg_id)
     elif action == "help":
@@ -75,10 +91,42 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
         await inspector.handle_user_command(chat_id, msg_id, chat_type)
     elif action == "chat":
         await inspector.handle_chat_command(chat_id, msg_id, chat_type)
-    elif action == "my":
-        await inspector.handle_my_command(chat_id, msg_id, user)
+    elif action == "info":
+        await send_message(
+            chat_id,
+            "<blockquote>🔎 <b>Message Inspector</b></blockquote>\n<blockquote>Reply <code>/info</code> to any message to inspect sender &amp; forward origin!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+    elif action == "id":
+        await send_message(
+            chat_id,
+            config.STRINGS["id_err"],
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+    elif action == "json":
+        await send_message(
+            chat_id,
+            "<blockquote>🧩 <b>Raw JSON Inspector</b></blockquote>\n<blockquote>Reply <code>/json</code> to any message to view its raw Telegram JSON!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+    elif action == "srmeta":
+        await send_message(
+            chat_id,
+            "<blockquote>🔗 <b>Vault Link Lookup</b></blockquote>\n<blockquote>Send <code>/srmeta &lt;link_id&gt;</code> or paste any direct/share link in chat!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
     elif action == "stat":
         await admin_panel.handle_stat_command(chat_id, msg_id)
+    elif action == "ping":
+        await admin_panel.handle_ping_command(chat_id, msg_id)
     elif action == "sup":
         await admin_panel.handle_sup_command(chat_id, msg_id)
     return True
@@ -114,7 +162,7 @@ async def process_update(update: dict, host_url: str):
                     await answer_callback_query(cq["id"], f"⏳ Slow down ({wait_sec}s)", show_alert=False)
                     return
 
-            if data.startswith("hub_go:") and chat_id and user_id:
+            if (data.startswith("hub_page:") or data.startswith("hub_go:")) and chat_id and user_id:
                 if await _handle_hub_callback(cq, chat_id, msg_id, chat_type, user, user_id, data):
                     return
 
@@ -138,16 +186,46 @@ async def process_update(update: dict, host_url: str):
                 if await ai_gif.handle_callback(cq, chat_id, msg_id, user_id, data):
                     return
 
-            if data in ("cancel_pdf", "make_pdf") and chat_id and user_id:
+            if data.startswith("gif_act:") and chat_id and user_id:
+                payload_id = data.split(":", 1)[1]
+                media_item = await database.get_media(payload_id)
+                if not media_item or not media_item.get("fileId"):
+                    await answer_callback_query(cq["id"], "⚠️ Video expired. Send it again.", show_alert=True)
+                    return
+                await answer_callback_query(cq["id"], "", show_alert=False)
+                await ai_gif.start_gif_studio(
+                    chat_id,
+                    msg_id,
+                    user_id,
+                    {"video": {"file_id": media_item["fileId"], "file_size": 0}},
+                )
+                return
+
+            if (data.startswith("act_ocr:") or data.startswith("act_stt:")) and chat_id and user_id:
+                payload_id = data.split(":", 1)[1]
+                act = "ocr" if data.startswith("act_ocr:") else "stt"
+                await answer_callback_query(cq["id"], "⏳ Processing...", show_alert=False)
+                await ai_chat.handle_quick_ai_action(chat_id, msg_id, user_id, payload_id, act)
+                return
+
+            if (data.startswith("img_stk:") or data.startswith("st_png:")) and chat_id:
+                if await tools.handle_st_png_callback(cq, chat_id, msg_id, data):
+                    return
+
+            if data.startswith("img_") and chat_id and user_id:
+                if await image_studio.handle_callback(cq, chat_id, msg_id, user_id, data):
+                    return
+
+            if data.startswith("av_") and chat_id and user_id:
+                if await audio_studio.handle_callback(cq, chat_id, msg_id, user_id, data):
+                    return
+
+            if (data in ("cancel_pdf", "make_pdf") or data.startswith("pdf_pro_")) and chat_id and user_id:
                 if await pdf_maker.handle_callback(cq, chat_id, msg_id, user_id, data):
                     return
 
             if data.startswith("yt_") and chat_id:
                 if await downloader.handle_yt_callback(cq, chat_id, msg_id, user, data):
-                    return
-
-            if data.startswith("st_png:") and chat_id:
-                if await tools.handle_st_png_callback(cq, chat_id, msg_id, data):
                     return
 
             if data == "check_subscription" and chat_id and user_id:
@@ -156,11 +234,12 @@ async def process_update(update: dict, host_url: str):
                     await answer_callback_query(cq["id"], "✅ Verified successfully!", show_alert=False)
                     orig_reply_id = cq_msg.get("reply_to_message", {}).get("message_id")
                     await delete_message(chat_id, msg_id)
+                    w_text, w_kb = config.get_hub_page(0, user.get("first_name", "User"))
                     await send_message(
                         chat_id,
-                        config.STRINGS["welcome"](user.get("first_name", "User")),
+                        w_text,
                         parse_mode="HTML",
-                        reply_markup=_welcome_markup(),
+                        reply_markup=w_kb,
                         reply_to_message_id=orig_reply_id,
                     )
                 else:
@@ -214,11 +293,12 @@ async def process_update(update: dict, host_url: str):
                 await inspector.handle_user_command(chat_id, msg_id, chat_type)
                 return
 
+            w_text, w_kb = config.get_hub_page(0, sender.get("first_name", "User"))
             await send_message(
                 chat_id,
-                config.STRINGS["welcome"](sender.get("first_name", "User")),
+                w_text,
                 parse_mode="HTML",
-                reply_markup=_welcome_markup(),
+                reply_markup=w_kb,
                 reply_to_message_id=msg_id,
             )
             return
@@ -233,6 +313,12 @@ async def process_update(update: dict, host_url: str):
             if text and await vault_mgr.handle_text_input(chat_id, msg_id, user_id, text, host_url):
                 return
             if await pdf_maker.handle_photo(chat_id, msg, user_id):
+                return
+            if await pdf_maker.handle_pro_message(chat_id, msg, user_id, text):
+                return
+            if await image_studio.handle_message(chat_id, msg, user_id, text):
+                return
+            if await audio_studio.handle_message(chat_id, msg, user_id, text):
                 return
             if await ai_voice.handle_message(chat_id, msg, user_id, text):
                 return
@@ -263,6 +349,14 @@ async def process_update(update: dict, host_url: str):
 
         if cmd == "/pdf":
             await pdf_maker.start_pdf_mode(chat_id, msg_id, user_id, msg)
+            return
+
+        if cmd == "/img":
+            await image_studio.start_image_studio(chat_id, msg_id, user_id)
+            return
+
+        if cmd == "/av":
+            await audio_studio.start_audio_studio(chat_id, msg_id, user_id)
             return
 
         if cmd == "/tools":
