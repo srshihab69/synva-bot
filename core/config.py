@@ -143,7 +143,7 @@ BOT_COMMANDS = [
 STRINGS = {
     "welcome": lambda name: (
         f"<blockquote>👋 <b>Hello, {html.escape(name or 'User')}!</b></blockquote>\n"
-        f"<blockquote>Welcome to <b>{BOT_NAME}</b> — your all-in-one <b>{AI_NAME}</b> ChatBox, Secure Media Vault, <b>{VOICE_NAME}</b>, Image &amp; Audio Studios, Pro PDF, Translator &amp; Downloader Suite. ⚡</blockquote>"
+        f"<blockquote>Welcome to <b>{BOT_NAME}</b> — your all-in-one <b>{AI_NAME}</b> ChatBox, Secure Media Vault, <b>{VOICE_NAME}</b>, Image &amp; Audio Studios, Pro PDF, Text-to-PDF/Pic, Translator &amp; Downloader Suite. ⚡</blockquote>"
     ),
     "help": (
         f"<blockquote>✨ <b>{BOT_NAME} • Command &amp; Feature Hub</b></blockquote>\n"
@@ -154,7 +154,11 @@ STRINGS = {
         f" · /gif - Convert video into HD GIF / Animation</blockquote>\n"
         f"<blockquote expandable>🧰 <b>Media &amp; Document Studios:</b>\n"
         f" · /tools - Open All Studios &amp; Tools Hub\n"
-        f" · /pdf - Pro PDF (100 Photos, Merge PDFs, Lock/Unlock)\n"
+        f" · /img - Image Studio (Auto Optimize, Custom KB, Text→Pic)\n"
+        f" · /av - Audio Studio (MP3, Slowed+Reverb, Mute Video)\n"
+        f" · /pdf - Pro PDF (Photos, Merge, Lock/Unlock, Text→PDF)\n"
+        f" · /tpdf - Direct Text/Markdown to PDF\n"
+        f" · /tpic - Direct Stylish Text to Image Card\n"
         f" · /yt &lt;query&gt; - Search YouTube &amp; download\n"
         f" · /dl &lt;url&gt; - Download TikTok, IG, FB, X, YT\n"
         f" · /tiktok - Download TikTok video or slideshow\n"
@@ -169,7 +173,7 @@ STRINGS = {
         f" · /id @username - Lookup profile by username\n"
         f" · /json - Inspect raw Telegram JSON\n"
         f" · /srmeta - Trigger media lookup via link\n"
-        f" · /stat • /ping • /sup</blockquote>\n"
+        f" · /stat • /sup</blockquote>\n"
         f"<blockquote expandable>🔐 <b>Smart Auto-Action &amp; Vault:</b>\n"
         f" · Send any Photo/Video/Audio/PDF for instant links + quick studio buttons\n"
         f" · Set Password, Expiry, View Limits &amp; Access Lock\n"
@@ -180,7 +184,7 @@ STRINGS = {
     ),
     "tools_hub": (
         f"<blockquote>🧰 <b>{BOT_NAME} • Studios &amp; Tools (Page 2/3)</b></blockquote>\n"
-        f"<blockquote>Select any Media Studio, Downloader, or Utility below:</blockquote>"
+        f"<blockquote>Choose any Media Studio, Text Converter, Downloader, or Utility below to launch it directly:</blockquote>"
     ),
     "stat": lambda media_count, lat, uptime_str, reqs, tt_count, users_count: (
         f"<blockquote>📊 <b>{BOT_NAME} • Live Telemetry</b></blockquote>\n"
@@ -286,16 +290,15 @@ def get_hub_page(page: int, name: str = "User") -> tuple:
                     {"text": "🤖 Synva AI", "callback_data": "hub_go:ai", "style": "primary"},
                 ],
                 [
-                    {"text": "🎙️ Synva Voice", "callback_data": "hub_go:tts", "style": "primary"},
-                    {"text": "🌐 Translator", "callback_data": "hub_go:tr", "style": "primary"},
+                    {"text": "🎙️ Voice", "callback_data": "hub_go:tts", "style": "primary"},
+                    {"text": "🌐 Translate", "callback_data": "hub_go:tr", "style": "primary"},
                 ],
                 [
                     {"text": "📄 Pro PDF", "callback_data": "hub_go:pdf", "style": "success"},
                     {"text": "🎞️ HD GIF", "callback_data": "hub_go:gif", "style": "success"},
                 ],
                 [
-                    {"text": "➡️ More", "callback_data": "hub_page:1", "style": "primary"},
-                    CLOSE_BUTTON,
+                    {"text": "✨ Explore All Tools", "callback_data": "hub_page:1", "style": "primary"},
                 ],
             ]
         }
@@ -306,16 +309,20 @@ def get_hub_page(page: int, name: str = "User") -> tuple:
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": "🖼️ Image Studio", "callback_data": "hub_go:img", "style": "primary"},
-                    {"text": "🎵 Audio Studio", "callback_data": "hub_go:av", "style": "primary"},
+                    {"text": "🖼️ Image", "callback_data": "hub_go:img", "style": "primary"},
+                    {"text": "🎵 Audio", "callback_data": "hub_go:av", "style": "primary"},
                 ],
                 [
-                    {"text": "🎬 YT Search", "callback_data": "hub_go:yt", "style": "primary"},
-                    {"text": "📥 Downloader", "callback_data": "hub_go:dl", "style": "primary"},
+                    {"text": "📝 Text→PDF", "callback_data": "hub_go:tpdf", "style": "success"},
+                    {"text": "🎨 Text→Pic", "callback_data": "hub_go:tpic", "style": "success"},
                 ],
                 [
-                    {"text": "🎭 Sticker", "callback_data": "hub_go:sticker", "style": "success"},
-                    {"text": "📱 QR Code", "callback_data": "hub_go:qr", "style": "success"},
+                    {"text": "🎬 YouTube", "callback_data": "hub_go:yt", "style": "primary"},
+                    {"text": "📥 Download", "callback_data": "hub_go:dl", "style": "primary"},
+                ],
+                [
+                    {"text": "🎭 Sticker", "callback_data": "hub_go:sticker", "style": "primary"},
+                    {"text": "📱 QR Code", "callback_data": "hub_go:qr", "style": "primary"},
                 ],
                 [
                     {"text": "✨ Fonts", "callback_data": "hub_go:font", "style": "primary"},
@@ -332,28 +339,27 @@ def get_hub_page(page: int, name: str = "User") -> tuple:
 
     text = (
         f"<blockquote>🔍 <b>{BOT_NAME} • Inspector &amp; Info (Page 3/3)</b></blockquote>\n"
-        f"<blockquote>Tap any lookup, telemetry, or support command below:</blockquote>"
+        f"<blockquote>Tap any lookup tool, live server stats, help guide, or support option below:</blockquote>"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": "👤 User Info", "callback_data": "hub_go:user", "style": "primary"},
-                {"text": "💬 Chat Info", "callback_data": "hub_go:chat", "style": "primary"},
+                {"text": "👤 User", "callback_data": "hub_go:user", "style": "primary"},
+                {"text": "💬 Chat", "callback_data": "hub_go:chat", "style": "primary"},
             ],
             [
                 {"text": "🔎 Msg Info", "callback_data": "hub_go:info", "style": "primary"},
-                {"text": "🪪 Lookup ID", "callback_data": "hub_go:id", "style": "primary"},
+                {"text": "🪪 Lookup", "callback_data": "hub_go:id", "style": "primary"},
             ],
             [
                 {"text": "🧩 Raw JSON", "callback_data": "hub_go:json", "style": "primary"},
-                {"text": "🔗 Vault Link", "callback_data": "hub_go:srmeta", "style": "primary"},
+                {"text": "🔗 Vault", "callback_data": "hub_go:srmeta", "style": "primary"},
             ],
             [
-                {"text": "📊 Live Stats", "callback_data": "hub_go:stat", "style": "success"},
-                {"text": "⚡ API Ping", "callback_data": "hub_go:ping", "style": "success"},
-            ],
-            [
+                {"text": "📊 Stats", "callback_data": "hub_go:stat", "style": "success"},
                 {"text": "💡 Help", "callback_data": "hub_go:help", "style": "primary"},
+            ],
+            [
                 {"text": "🛡️ Support", "callback_data": "hub_go:sup", "style": "primary"},
             ],
             [
