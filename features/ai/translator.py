@@ -15,7 +15,6 @@ from core.telegram_api import (
 from security.sanitizer import sanitize_ai_output
 
 tr_sessions = {}
-last_tr_texts = {}
 
 TR_LANGS = [
     ("bn", "🇧🇩 Bangla"),
@@ -204,39 +203,34 @@ def _tr_ready_markup() -> dict:
     }
 
 
-def _tr_result_markup(translated: str) -> dict:
-    if len(translated) <= 256:
-        copy_btn = {"text": "Copy", "copy_text": {"text": translated}, "style": "success"}
-    else:
-        copy_btn = {"text": "Copy", "callback_data": "ais_tr_copy", "style": "success"}
+def _tr_result_markup() -> dict:
     return {
         "inline_keyboard": [
-            [copy_btn],
-            [{"text": "🔄 Change Lang", "callback_data": "ais_tr_change", "style": "primary"}],
+            [{"text": "🌐 Switch Language", "callback_data": "ais_tr_change", "style": "primary"}],
             [{"text": "❌ Cancel", "callback_data": "ais_tr_res_cancel", "style": "danger"}],
         ]
     }
 
 
-async def _send_translation_result(chat_id: int, msg_id: int, user_id: int, source_text: str, target_lang: str, interactive: bool = False):
+async def _send_translation_result(
+    chat_id: int,
+    msg_id: int,
+    user_id: int,
+    source_text: str,
+    target_lang: str,
+    interactive: bool = False,
+):
     await send_chat_action(chat_id, "typing")
     translated, src_lang = await translate_text_pro(source_text[:3000], target_lang)
     if translated:
-        translated = sanitize_ai_output(translated)
-        last_tr_texts[user_id] = translated
-        if interactive:
-            kb = _tr_result_markup(translated)
-        else:
-            if len(translated) <= 256:
-                kb = {"inline_keyboard": [[{"text": "Copy", "copy_text": {"text": translated}, "style": "success"}], [config.CLOSE_BUTTON]]}
-            else:
-                kb = {"inline_keyboard": [[{"text": "Copy", "callback_data": "ais_tr_copy", "style": "success"}], [config.CLOSE_BUTTON]]}
-
+        translated = sanitize_ai_output(translated)[:3800]
+        kb = _tr_result_markup() if interactive else {"inline_keyboard": [[config.CLOSE_BUTTON]]}
+        lang_tag = html.escape(TR_NAME_MAP.get(target_lang, target_lang).split()[-1])
         res = await send_message(
             chat_id,
             (
                 f"<blockquote>🌐 <b>Translation ({html.escape(str(src_lang))} → {html.escape(target_lang)})</b></blockquote>\n"
-                f"<blockquote>{html.escape(translated)}</blockquote>"
+                f"<pre><code class=\"language-{lang_tag}\">{html.escape(translated)}</code></pre>"
             ),
             parse_mode="HTML",
             reply_markup=kb,
@@ -330,21 +324,6 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         )
         return True
 
-    if data == "ais_tr_copy":
-        txt = last_tr_texts.get(user_id) or ""
-        if not txt:
-            await answer_callback_query(cq["id"], "⚠️ Translation expired.", show_alert=True)
-            return True
-        await answer_callback_query(cq["id"], "", show_alert=False)
-        await send_message(
-            chat_id,
-            f"<code>{html.escape(txt[:3900])}</code>",
-            parse_mode="HTML",
-            reply_to_message_id=msg_id,
-            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
-        )
-        return True
-
     if data == "ais_tr_home":
         sess = tr_sessions.setdefault(user_id, {"target_lang": "", "pending_text": "", "prompt_msg_id": msg_id, "last_btn_msg_id": None})
         sess["target_lang"] = ""
@@ -423,7 +402,7 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         if pending:
             tr_sessions.pop(user_id, None)
             await answer_callback_query(cq["id"], "🌐 Translating...", show_alert=False)
-            await _send_translation_result(chat_id, msg_id, user_id, pending, lang_code, interactive=False)
+            await _send_translation_result(chat_id, None, user_id, pending, lang_code, interactive=False)
             return True
 
         lang_label = TR_NAME_MAP.get(lang_code, lang_code.upper())
