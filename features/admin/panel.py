@@ -193,12 +193,14 @@ async def handle_admin_command(chat_id: int, msg_id: int, user_id: int):
         return
     db_ok, db_ms, _ = await database.test_db_connection()
     db_line = f"🟢 Connected (<code>{db_ms}ms</code>)" if db_ok else "🔴 Disconnected"
+    saved_only = sum(1 for uid in config.user_id_cache if uid not in config.active_users)
     await send_message(
         chat_id,
         (
             f"<blockquote>🛡️ <b>{config.BOT_NAME} • Admin Panel</b></blockquote>\n"
             f"<blockquote>┌─ 🗄️ Database: {db_line}\n"
-            f"├─ 👥 Total Users: <code>{len(config.active_users)}</code>\n"
+            f"├─ 👥 Registered Users: <code>{len(config.active_users)}</code>\n"
+            f"├─ 🗂️ Saved Profiles: <code>{saved_only}</code>\n"
             f"├─ 🏷️ Indexed Handles: <code>{len(config.username_cache)}</code>\n"
             f"├─ 📨 Requests: <code>{config.bot_stats['requests']}</code>\n"
             f"├─ 🔍 YT Searches: <code>{config.bot_stats['yt_searches']}</code>\n"
