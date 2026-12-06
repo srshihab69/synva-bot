@@ -543,8 +543,8 @@ async def handle_quick_ai_action(chat_id: int, msg_id: int, user_id: int, payloa
         raw = await download_tg_file_bytes(media_item["fileId"], max_bytes=15 * 1024 * 1024)
         if raw:
             if action == "ocr":
-                sys_p = f"You are {config.AI_NAME} OCR engine. Extract all visible text from the image accurately, preserving structure and line breaks. Return only the extracted text."
-                usr_p = "Extract all text from this image cleanly."
+                sys_p = f"You are {config.AI_NAME} OCR engine. Extract all visible text from the image accurately, preserving line breaks. Return only the extracted text."
+                usr_p = "Extract all readable text from this image."
                 mime = "image/jpeg"
             else:
                 sys_p = f"You are {config.AI_NAME} transcription engine. Transcribe this voice or audio accurately in its original language, followed by a brief 2-3 bullet summary."
@@ -585,11 +585,11 @@ def _ai_three_buttons() -> dict:
     return {
         "inline_keyboard": [
             [
-                {"text": "🗂️ Saved Prompts", "callback_data": "ais_ai_prompts", "style": "primary"},
-                {"text": "🧹 Clear Memory", "callback_data": "ais_ai_clear_ask", "style": "primary"},
+                {"text": "🗂️ Prompts", "callback_data": "ais_ai_prompts", "style": "primary"},
+                {"text": "🧹 Clear", "callback_data": "ais_ai_clear_ask", "style": "primary"},
             ],
             [
-                {"text": "❌ Exit AI Chat", "callback_data": "ais_ai_exit", "style": "danger"},
+                {"text": "❌ Exit AI", "callback_data": "ais_ai_exit", "style": "danger"},
             ],
         ]
     }
