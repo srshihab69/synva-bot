@@ -1,3 +1,4 @@
+import asyncio
 import html
 import re
 from urllib.parse import quote
@@ -51,11 +52,12 @@ def _has_bengali(text: str) -> bool:
     return any("\u0980" <= ch <= "\u09FF" for ch in text)
 
 
-async def _hide_buttons(chat_id: int, message_id: int):
+async def _keep_only_copy_button(chat_id: int, message_id: int, copy_btn: dict = None):
     if not message_id:
         return
+    kb = {"inline_keyboard": [[copy_btn]]} if copy_btn else {"inline_keyboard": []}
     try:
-        await edit_message_reply_markup(chat_id, message_id, {"inline_keyboard": []})
+        await edit_message_reply_markup(chat_id, message_id, kb)
     except Exception:
         pass
 
@@ -203,13 +205,13 @@ def _tr_ready_markup() -> dict:
     }
 
 
-def _tr_result_markup() -> dict:
-    return {
-        "inline_keyboard": [
-            [{"text": "🌐 Switch Language", "callback_data": "ais_tr_change", "style": "primary"}],
-            [{"text": "❌ Cancel", "callback_data": "ais_tr_res_cancel", "style": "danger"}],
-        ]
-    }
+def _tr_result_markup(copy_btn: dict = None) -> dict:
+    rows = []
+    if copy_btn:
+        rows.append([copy_btn])
+    rows.append([{"text": "🌐 Switch Language", "callback_data": "ais_tr_change", "style": "primary"}])
+    rows.append([{"text": "❌ Cancel", "callback_data": "ais_tr_res_cancel", "style": "danger"}])
+    return {"inline_keyboard": rows}
 
 
 async def _send_translation_result(
@@ -221,31 +223,81 @@ async def _send_translation_result(
     interactive: bool = False,
 ):
     await send_chat_action(chat_id, "typing")
-    translated, src_lang = await translate_text_pro(source_text[:3000], target_lang)
+    wait_res = await send_message(
+        chat_id,
+        "<code>⠋</code> <b>Translating.</b>",
+        parse_mode="HTML",
+        reply_to_message_id=msg_id,
+    )
+    wait_id = wait_res["result"]["message_id"] if (wait_res and wait_res.get("ok")) else None
+
+    stop_anim = asyncio.Event()
+
+    async def _animate_translating():
+        frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        dots = [".", "..", "..."]
+        i = 0
+        while not stop_anim.is_set() and wait_id:
+            try:
+                await asyncio.wait_for(stop_anim.wait(), timeout=0.9)
+                break
+            except asyncio.TimeoutError:
+                i += 1
+                f = frames[i % len(frames)]
+                d = dots[i % len(dots)]
+                try:
+                    await edit_message_text(chat_id, wait_id, f"<code>{f}</code> <b>Translating{d}</b>", parse_mode="HTML")
+                except Exception:
+                    pass
+
+    anim_task = asyncio.create_task(_animate_translating())
+    try:
+        translated, src_lang = await translate_text_pro(source_text[:3000], target_lang)
+    finally:
+        stop_anim.set()
+        await anim_task
+
     if translated:
         translated = sanitize_ai_output(translated)[:3800]
-        kb = _tr_result_markup() if interactive else {"inline_keyboard": [[config.CLOSE_BUTTON]]}
-        lang_tag = html.escape(TR_NAME_MAP.get(target_lang, target_lang).split()[-1])
-        res = await send_message(
-            chat_id,
-            (
-                f"<blockquote>🌐 <b>Translation ({html.escape(str(src_lang))} → {html.escape(target_lang)})</b></blockquote>\n"
-                f"<pre><code class=\"language-{lang_tag}\">{html.escape(translated)}</code></pre>"
-            ),
-            parse_mode="HTML",
-            reply_markup=kb,
-            reply_to_message_id=msg_id,
+        if len(translated) <= 256:
+            copy_btn = {"text": "Copy", "copy_text": {"text": translated}, "style": "success"}
+            body_html = f"<blockquote>{html.escape(translated)}</blockquote>"
+        else:
+            copy_btn = None
+            lang_tag = html.escape(TR_NAME_MAP.get(target_lang, target_lang).split()[-1])
+            body_html = f'<pre><code class="language-{lang_tag}">{html.escape(translated)}</code></pre>'
+
+        if interactive:
+            kb = _tr_result_markup(copy_btn)
+        else:
+            rows = []
+            if copy_btn:
+                rows.append([copy_btn])
+            rows.append([config.CLOSE_BUTTON])
+            kb = {"inline_keyboard": rows}
+
+        final_html = (
+            f"<blockquote>🌐 <b>Translation ({html.escape(str(src_lang))} → {html.escape(target_lang)})</b></blockquote>\n"
+            f"{body_html}"
         )
-        if interactive and user_id in tr_sessions and res and res.get("ok"):
-            tr_sessions[user_id]["last_btn_msg_id"] = res["result"]["message_id"]
+
+        if wait_id:
+            res = await edit_message_text(chat_id, wait_id, final_html, parse_mode="HTML", reply_markup=kb)
+            result_msg_id = wait_id if (res and res.get("ok")) else None
+        else:
+            res = await send_message(chat_id, final_html, parse_mode="HTML", reply_markup=kb, reply_to_message_id=msg_id)
+            result_msg_id = res["result"]["message_id"] if (res and res.get("ok")) else None
+
+        if interactive and user_id in tr_sessions and result_msg_id:
+            tr_sessions[user_id]["last_btn_msg_id"] = result_msg_id
+            tr_sessions[user_id]["last_copy_btn"] = copy_btn
     else:
-        await send_message(
-            chat_id,
-            "<blockquote>❌ Translation failed right now. Please try again.</blockquote>",
-            parse_mode="HTML",
-            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
-            reply_to_message_id=msg_id,
-        )
+        err_html = "<blockquote>❌ Translation failed right now. Please try again.</blockquote>"
+        err_kb = {"inline_keyboard": [[config.CLOSE_BUTTON]]}
+        if wait_id:
+            await edit_message_text(chat_id, wait_id, err_html, parse_mode="HTML", reply_markup=err_kb)
+        else:
+            await send_message(chat_id, err_html, parse_mode="HTML", reply_markup=err_kb, reply_to_message_id=msg_id)
 
 
 async def start_tr_studio(chat_id: int, msg_id: int, user_id: int, text: str = "", reply_msg: dict = None):
@@ -288,6 +340,7 @@ async def start_tr_studio(chat_id: int, msg_id: int, user_id: int, text: str = "
         "pending_text": pending_text[:3000],
         "prompt_msg_id": res["result"]["message_id"] if (res and res.get("ok")) else None,
         "last_btn_msg_id": None,
+        "last_copy_btn": None,
     }
 
 
@@ -313,9 +366,10 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
     if data == "ais_tr_res_cancel":
         sess = tr_sessions.pop(user_id, None)
         await answer_callback_query(cq["id"], "❌ Translator Closed", show_alert=False)
-        await _hide_buttons(chat_id, msg_id)
+        copy_btn = sess.get("last_copy_btn") if sess else None
+        await _keep_only_copy_button(chat_id, msg_id, copy_btn)
         if sess and sess.get("last_btn_msg_id") and sess["last_btn_msg_id"] != msg_id:
-            await _hide_buttons(chat_id, sess["last_btn_msg_id"])
+            await _keep_only_copy_button(chat_id, sess["last_btn_msg_id"], copy_btn)
         await send_message(
             chat_id,
             f"<blockquote>👋 <b>Exited {config.AI_NAME} Translator.</b>\nSend <code>/tr</code> anytime to start again!</blockquote>",
@@ -325,7 +379,10 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         return True
 
     if data == "ais_tr_home":
-        sess = tr_sessions.setdefault(user_id, {"target_lang": "", "pending_text": "", "prompt_msg_id": msg_id, "last_btn_msg_id": None})
+        sess = tr_sessions.setdefault(
+            user_id,
+            {"target_lang": "", "pending_text": "", "prompt_msg_id": msg_id, "last_btn_msg_id": None, "last_copy_btn": None},
+        )
         sess["target_lang"] = ""
         sess["prompt_msg_id"] = msg_id
         await answer_callback_query(cq["id"], "", show_alert=False)
@@ -355,15 +412,17 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
             "pending_text": "",
             "prompt_msg_id": res["result"]["message_id"] if (res and res.get("ok")) else None,
             "last_btn_msg_id": None,
+            "last_copy_btn": None,
         }
         return True
 
     if data == "ais_tr_change":
         sess = tr_sessions.get(user_id) or {}
+        copy_btn = sess.get("last_copy_btn")
         await answer_callback_query(cq["id"], "", show_alert=False)
-        await _hide_buttons(chat_id, msg_id)
+        await _keep_only_copy_button(chat_id, msg_id, copy_btn)
         if sess.get("last_btn_msg_id") and sess["last_btn_msg_id"] != msg_id:
-            await _hide_buttons(chat_id, sess["last_btn_msg_id"])
+            await _keep_only_copy_button(chat_id, sess["last_btn_msg_id"], copy_btn)
         res = await send_message(
             chat_id,
             f"<blockquote>🌐 <b>{config.AI_NAME} Translator</b></blockquote>\n<blockquote>Select new target language below:</blockquote>",
@@ -375,6 +434,7 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
             "pending_text": "",
             "prompt_msg_id": res["result"]["message_id"] if (res and res.get("ok")) else None,
             "last_btn_msg_id": None,
+            "last_copy_btn": None,
         }
         return True
 
@@ -393,7 +453,13 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
 
     if data.startswith("ais_tr_lang:"):
         lang_code = data.split(":", 1)[1]
-        sess = tr_sessions.get(user_id) or {"target_lang": "", "pending_text": "", "prompt_msg_id": None, "last_btn_msg_id": None}
+        sess = tr_sessions.get(user_id) or {
+            "target_lang": "",
+            "pending_text": "",
+            "prompt_msg_id": None,
+            "last_btn_msg_id": None,
+            "last_copy_btn": None,
+        }
         pending = sess.get("pending_text") or ""
         try:
             await delete_message(chat_id, msg_id)
@@ -421,6 +487,7 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
             "pending_text": "",
             "prompt_msg_id": res["result"]["message_id"] if (res and res.get("ok")) else None,
             "last_btn_msg_id": sess.get("last_btn_msg_id"),
+            "last_copy_btn": sess.get("last_copy_btn"),
         }
         return True
 
@@ -438,7 +505,8 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
             pass
         sess["prompt_msg_id"] = None
     if sess.get("last_btn_msg_id"):
-        await _hide_buttons(chat_id, sess["last_btn_msg_id"])
+        await _keep_only_copy_button(chat_id, sess["last_btn_msg_id"], sess.get("last_copy_btn"))
         sess["last_btn_msg_id"] = None
+        sess["last_copy_btn"] = None
     await _send_translation_result(chat_id, msg["message_id"], user_id, text, sess["target_lang"], interactive=True)
     return True
