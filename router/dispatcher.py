@@ -53,6 +53,10 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
         await image_studio.start_image_studio(chat_id, msg_id, user_id)
     elif action == "av":
         await audio_studio.start_audio_studio(chat_id, msg_id, user_id)
+    elif action == "tpdf":
+        await pdf_maker.start_text_to_pdf(chat_id, msg_id, user_id)
+    elif action == "tpic":
+        await image_studio.start_text_to_pic(chat_id, msg_id, user_id)
     elif action == "yt":
         await downloader.handle_yt_command(chat_id, msg_id, "")
     elif action == "dl":
@@ -125,8 +129,6 @@ async def _handle_hub_callback(cq: dict, chat_id: int, msg_id: int, chat_type: s
         )
     elif action == "stat":
         await admin_panel.handle_stat_command(chat_id, msg_id)
-    elif action == "ping":
-        await admin_panel.handle_ping_command(chat_id, msg_id)
     elif action == "sup":
         await admin_panel.handle_sup_command(chat_id, msg_id)
     return True
@@ -351,8 +353,24 @@ async def process_update(update: dict, host_url: str):
             await pdf_maker.start_pdf_mode(chat_id, msg_id, user_id, msg)
             return
 
+        if cmd == "/tpdf":
+            parts = text.split(None, 1)
+            prefill = parts[1].strip() if len(parts) > 1 else (
+                (msg.get("reply_to_message", {}).get("text") or msg.get("reply_to_message", {}).get("caption") or "").strip()
+            )
+            await pdf_maker.start_text_to_pdf(chat_id, msg_id, user_id, prefill_text=prefill)
+            return
+
         if cmd == "/img":
             await image_studio.start_image_studio(chat_id, msg_id, user_id)
+            return
+
+        if cmd == "/tpic":
+            parts = text.split(None, 1)
+            prefill = parts[1].strip() if len(parts) > 1 else (
+                (msg.get("reply_to_message", {}).get("text") or msg.get("reply_to_message", {}).get("caption") or "").strip()
+            )
+            await image_studio.start_text_to_pic(chat_id, msg_id, user_id, prefill_text=prefill)
             return
 
         if cmd == "/av":
@@ -373,8 +391,8 @@ async def process_update(update: dict, host_url: str):
             )
             return
 
-        if cmd in ("/test", "/testapi"):
-            await admin_panel.handle_test_command(chat_id, msg_id, user_id)
+        if cmd == "/testapi":
+            await admin_panel.handle_testapi_command(chat_id, msg_id, user_id)
             return
 
         if cmd == "/admin":
@@ -475,10 +493,6 @@ async def process_update(update: dict, host_url: str):
                 reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
-            return
-
-        if cmd in ("/pong", "/ping"):
-            await admin_panel.handle_ping_command(chat_id, msg_id)
             return
 
         if cmd == "/stat":
