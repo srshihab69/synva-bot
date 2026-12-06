@@ -132,7 +132,7 @@ BOT_COMMANDS = [
     {"command": "ai", "description": "🤖 Chat with Synva AI"},
     {"command": "tts", "description": "🎙️ Synva Voice Studio"},
     {"command": "tr", "description": "🌐 Smart AI Translator"},
-    {"command": "pdf", "description": "📄 Merge photos to PDF"},
+    {"command": "pdf", "description": "📄 Pro PDF Studio"},
     {"command": "gif", "description": "🎞️ Video to HD GIF"},
     {"command": "dl", "description": "📥 Download social video"},
     {"command": "tools", "description": "🧰 All tools & commands"},
@@ -143,51 +143,44 @@ BOT_COMMANDS = [
 STRINGS = {
     "welcome": lambda name: (
         f"<blockquote>👋 <b>Hello, {html.escape(name or 'User')}!</b></blockquote>\n"
-        f"<blockquote>Welcome to <b>{BOT_NAME}</b> — your all-in-one <b>{AI_NAME}</b> ChatBox, Secure Media Vault, YouTube Search &amp; Downloader, <b>{VOICE_NAME}</b>, HD GIF, PDF &amp; Translator Suite. ⚡</blockquote>"
+        f"<blockquote>Welcome to <b>{BOT_NAME}</b> — your all-in-one <b>{AI_NAME}</b> ChatBox, Secure Media Vault, <b>{VOICE_NAME}</b>, Image &amp; Audio Studios, Pro PDF, Translator &amp; Downloader Suite. ⚡</blockquote>"
     ),
     "help": (
         f"<blockquote>✨ <b>{BOT_NAME} • Command &amp; Feature Hub</b></blockquote>\n"
         f"<blockquote expandable>🤖 <b>{AI_NAME} &amp; Voice Studio:</b>\n"
-        f" · /ai - Open {AI_NAME} ChatBox (Memory + Coding + Vision)\n"
+        f" · /ai - Open {AI_NAME} ChatBox (Voice + Vision + Memory)\n"
         f" · /tts - {VOICE_NAME} (10 Languages + Auto-Translate)\n"
         f" · /tr - Interactive AI Translator (20 Languages)\n"
         f" · /gif - Convert video into HD GIF / Animation</blockquote>\n"
-        f"<blockquote expandable>📋 <b>Info &amp; Lookup Commands:</b>\n"
-        f" · /start - Start {BOT_NAME}\n"
-        f" · /tools - Interactive Tools &amp; Lookup Hub\n"
-        f" · /user - Select any user or bot\n"
-        f" · /chat - Select any group or channel\n"
-        f" · /my - View your own profile card\n"
-        f" · /info - Inspect replied message &amp; sender\n"
-        f" · /id @username - Lookup profile by username\n"
-        f" · /json - Inspect raw Telegram JSON\n"
-        f" · /srmeta - Trigger media lookup via link</blockquote>\n"
-        f"<blockquote expandable>🎬 <b>YouTube &amp; Media Tools:</b>\n"
+        f"<blockquote expandable>🧰 <b>Media &amp; Document Studios:</b>\n"
+        f" · /tools - Open All Studios &amp; Tools Hub\n"
+        f" · /pdf - Pro PDF (100 Photos, Merge PDFs, Lock/Unlock)\n"
         f" · /yt &lt;query&gt; - Search YouTube &amp; download\n"
         f" · /dl &lt;url&gt; - Download TikTok, IG, FB, X, YT\n"
         f" · /tiktok - Download TikTok video or slideshow\n"
         f" · /sticker - Convert photo to sticker\n"
-        f" · /pdf - Merge up to 100 photos into a PDF\n"
         f" · /qr &lt;text&gt; - Generate a QR code image\n"
         f" · /font &lt;text&gt; - Generate stylish bio fonts</blockquote>\n"
-        f"<blockquote expandable>🔐 <b>Auto-Detect &amp; Vault Security:</b>\n"
-        f" · Send any media for Direct &amp; Share Links + Vault Controls\n"
-        f" · Set Password, Expiry, 1-Time / N-User Views &amp; Access Lock\n"
-        f" · Paste your own link in chat anytime to manage or remove it\n"
+        f"<blockquote expandable>📋 <b>Info &amp; Lookup Commands:</b>\n"
+        f" · /my - View your own profile card\n"
+        f" · /user - Select any user or bot\n"
+        f" · /chat - Select any group or channel\n"
+        f" · /info - Inspect replied message &amp; sender\n"
+        f" · /id @username - Lookup profile by username\n"
+        f" · /json - Inspect raw Telegram JSON\n"
+        f" · /srmeta - Trigger media lookup via link\n"
+        f" · /stat • /ping • /sup</blockquote>\n"
+        f"<blockquote expandable>🔐 <b>Smart Auto-Action &amp; Vault:</b>\n"
+        f" · Send any Photo/Video/Audio/PDF for instant links + quick studio buttons\n"
+        f" · Set Password, Expiry, View Limits &amp; Access Lock\n"
         f" · Send TikTok / IG / FB / X / YT or short links directly\n"
-        f" · Send Sticker to convert it into PNG with one tap\n"
         f" · Type @username or t.me/link for auto-lookup</blockquote>\n"
         f"<blockquote>🛡️ Support: @SRModxPremium • /sup\n"
         f"⚡ Powered by {BOT_NAME} • @sr_premiumApp</blockquote>"
     ),
     "tools_hub": (
-        f"<blockquote>🧰 <b>{BOT_NAME} • Tools &amp; Command Hub</b></blockquote>\n"
-        f"<blockquote>Tap any option below or send a command directly in chat:</blockquote>\n"
-        f"<blockquote expandable>⚡ <b>Quick Commands:</b>\n"
-        f" · /yt &lt;query&gt; • /dl &lt;url&gt; • /tiktok\n"
-        f" · /qr &lt;text&gt; • /font &lt;text&gt; • /sticker\n"
-        f" · /id @username • /json • /srmeta &lt;id&gt;\n"
-        f" · /stat • /ping • /sup</blockquote>"
+        f"<blockquote>🧰 <b>{BOT_NAME} • Studios &amp; Tools (Page 2/3)</b></blockquote>\n"
+        f"<blockquote>Select any Media Studio, Downloader, or Utility below:</blockquote>"
     ),
     "stat": lambda media_count, lat, uptime_str, reqs, tt_count, users_count: (
         f"<blockquote>📊 <b>{BOT_NAME} • Live Telemetry</b></blockquote>\n"
@@ -208,7 +201,7 @@ STRINGS = {
     "guide": (
         f"<blockquote>ℹ️ <b>How to use {BOT_NAME}:</b></blockquote>\n"
         f"<blockquote>┌─ 🤖 Use /ai to chat with {AI_NAME}\n"
-        f"├─ 📎 Send any file for protected Direct &amp; Share Links\n"
+        f"├─ 📎 Send any file for protected links + quick tools\n"
         f"├─ 🎬 Use /yt or send TikTok/IG/FB/X/YT links\n"
         f"├─ 🔗 Send short links (bit.ly/tinyurl) to reveal URL\n"
         f"└─ 🔍 Type @username or t.me link for lookup</blockquote>"
@@ -280,3 +273,94 @@ CHAT_INFO_KEYBOARD = {
 HIDE_KEYBOARD = {"remove_keyboard": True}
 
 CLOSE_BUTTON = {"text": "🗑️ Close", "callback_data": "close_msg", "style": "danger"}
+
+
+def get_hub_page(page: int, name: str = "User") -> tuple:
+    p = max(0, min(2, int(page)))
+    if p == 0:
+        text = STRINGS["welcome"](name)
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "🆔 My Info", "callback_data": "hub_go:my", "style": "success"},
+                    {"text": "🤖 Synva AI", "callback_data": "hub_go:ai", "style": "primary"},
+                ],
+                [
+                    {"text": "🎙️ Synva Voice", "callback_data": "hub_go:tts", "style": "primary"},
+                    {"text": "🌐 Translator", "callback_data": "hub_go:tr", "style": "primary"},
+                ],
+                [
+                    {"text": "📄 Pro PDF", "callback_data": "hub_go:pdf", "style": "success"},
+                    {"text": "🎞️ HD GIF", "callback_data": "hub_go:gif", "style": "success"},
+                ],
+                [
+                    {"text": "➡️ More", "callback_data": "hub_page:1", "style": "primary"},
+                    CLOSE_BUTTON,
+                ],
+            ]
+        }
+        return text, kb
+
+    if p == 1:
+        text = STRINGS["tools_hub"]
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "🖼️ Image Studio", "callback_data": "hub_go:img", "style": "primary"},
+                    {"text": "🎵 Audio Studio", "callback_data": "hub_go:av", "style": "primary"},
+                ],
+                [
+                    {"text": "🎬 YT Search", "callback_data": "hub_go:yt", "style": "primary"},
+                    {"text": "📥 Downloader", "callback_data": "hub_go:dl", "style": "primary"},
+                ],
+                [
+                    {"text": "🎭 Sticker", "callback_data": "hub_go:sticker", "style": "success"},
+                    {"text": "📱 QR Code", "callback_data": "hub_go:qr", "style": "success"},
+                ],
+                [
+                    {"text": "✨ Fonts", "callback_data": "hub_go:font", "style": "primary"},
+                    {"text": "🎵 TikTok", "callback_data": "hub_go:tiktok", "style": "primary"},
+                ],
+                [
+                    {"text": "⬅️ Prev", "callback_data": "hub_page:0", "style": "primary"},
+                    {"text": "➡️ Next", "callback_data": "hub_page:2", "style": "primary"},
+                ],
+                [CLOSE_BUTTON],
+            ]
+        }
+        return text, kb
+
+    text = (
+        f"<blockquote>🔍 <b>{BOT_NAME} • Inspector &amp; Info (Page 3/3)</b></blockquote>\n"
+        f"<blockquote>Tap any lookup, telemetry, or support command below:</blockquote>"
+    )
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": "👤 User Info", "callback_data": "hub_go:user", "style": "primary"},
+                {"text": "💬 Chat Info", "callback_data": "hub_go:chat", "style": "primary"},
+            ],
+            [
+                {"text": "🔎 Msg Info", "callback_data": "hub_go:info", "style": "primary"},
+                {"text": "🪪 Lookup ID", "callback_data": "hub_go:id", "style": "primary"},
+            ],
+            [
+                {"text": "🧩 Raw JSON", "callback_data": "hub_go:json", "style": "primary"},
+                {"text": "🔗 Vault Link", "callback_data": "hub_go:srmeta", "style": "primary"},
+            ],
+            [
+                {"text": "📊 Live Stats", "callback_data": "hub_go:stat", "style": "success"},
+                {"text": "⚡ API Ping", "callback_data": "hub_go:ping", "style": "success"},
+            ],
+            [
+                {"text": "💡 Help", "callback_data": "hub_go:help", "style": "primary"},
+                {"text": "🛡️ Support", "callback_data": "hub_go:sup", "style": "primary"},
+            ],
+            [
+                {"text": "⬅️ Prev", "callback_data": "hub_page:1", "style": "primary"},
+                {"text": "🏠 Home", "callback_data": "hub_page:0", "style": "success"},
+            ],
+            [CLOSE_BUTTON],
+        ]
+    }
+    return text, kb
