@@ -747,6 +747,7 @@ async def handle_media_and_entities_inspection(
         m_extra = ""
         size_str = "N/A"
         is_pdf_doc = False
+        is_image_doc = False
 
         if msg.get("photo"):
             file_obj = msg["photo"][-1]
@@ -791,9 +792,11 @@ async def handle_media_and_entities_inspection(
             file_type_name = "document"
             fsize = file_obj.get("file_size") or 0
             size_str = f"{round(fsize / (1024 * 1024), 2)} MB" if fsize >= 1024 * 1024 else (f"{round(fsize / 1024, 2)} KB" if fsize else "N/A")
-            mime = html.escape(file_obj.get("mime_type") or "unknown")
+            raw_mime = str(file_obj.get("mime_type") or "").lower()
+            mime = html.escape(raw_mime or "unknown")
             fname_low = str(file_obj.get("file_name") or "").lower()
-            is_pdf_doc = str(file_obj.get("mime_type") or "").lower() == "application/pdf" or fname_low.endswith(".pdf")
+            is_pdf_doc = raw_mime == "application/pdf" or fname_low.endswith(".pdf")
+            is_image_doc = raw_mime.startswith("image/") or fname_low.endswith((".webp", ".png", ".jpg", ".jpeg"))
             m_extra = (
                 f"\n├─ 📛 Name: <code>{html.escape(file_obj.get('file_name') or 'Document')}</code>"
                 f"\n├─ 🧩 MIME: <code>{mime}</code>"
@@ -870,13 +873,13 @@ async def handle_media_and_entities_inspection(
             inline_buttons.append(copy_row)
 
         if payload_id:
-            if file_type_name == "photo":
+            if file_type_name == "photo" or is_image_doc:
                 inline_buttons.append([
                     {"text": "🎭 Sticker", "callback_data": f"img_stk:{payload_id}", "style": "primary"},
                     {"text": "📄 PDF", "callback_data": f"pdf_pro_act:one:{payload_id}", "style": "primary"},
                 ])
                 inline_buttons.append([
-                    {"text": "🗜️ Compress", "callback_data": f"img_menu:{payload_id}", "style": "success"},
+                    {"text": "🖼️ Studio", "callback_data": f"img_menu:{payload_id}", "style": "success"},
                     {"text": "📝 Get Text", "callback_data": f"act_ocr:{payload_id}", "style": "success"},
                 ])
             elif file_type_name in ("video", "gif"):
@@ -899,14 +902,14 @@ async def handle_media_and_entities_inspection(
                 ])
             elif is_pdf_doc:
                 inline_buttons.append([
-                    {"text": "🔐 Lock PDF", "callback_data": f"pdf_pro_act:lock:{payload_id}", "style": "primary"},
+                    {"text": "🔐 Lock", "callback_data": f"pdf_pro_act:lock:{payload_id}", "style": "primary"},
                     {"text": "🔓 Unlock", "callback_data": f"pdf_pro_act:unlock:{payload_id}", "style": "primary"},
                 ])
                 inline_buttons.append([
                     {"text": "📑 Merge PDF", "callback_data": f"pdf_pro_act:merge:{payload_id}", "style": "success"},
                 ])
             elif file_type_name == "sticker" and not (file_obj.get("is_animated") or file_obj.get("is_video")):
-                inline_buttons.append([{"text": "🖼️ Convert to PNG", "callback_data": f"st_png:{payload_id}", "style": "success"}])
+                inline_buttons.append([{"text": "🖼️ To PNG", "callback_data": f"st_png:{payload_id}", "style": "success"}])
 
         if share_deep_link:
             inline_buttons.append([{"text": "📤 Share Link", "switch_inline_query": share_deep_link, "style": "primary"}])
