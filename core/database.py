@@ -110,7 +110,7 @@ def _merge_profile(existing: dict, incoming: dict) -> dict:
     return merged
 
 
-def cache_user_memory(user_obj: dict) -> dict:
+def cache_user_memory(user_obj: dict, is_registered: bool = False) -> dict:
     if not user_obj:
         return {}
     uid = user_obj.get("id") or user_obj.get("user_id")
@@ -119,7 +119,8 @@ def cache_user_memory(user_obj: dict) -> dict:
             uid_int = int(uid)
         except Exception:
             return {}
-        config.active_users.add(uid_int)
+        if is_registered:
+            config.active_users.add(uid_int)
         existing = config.user_id_cache.get(uid_int, {})
         merged = _merge_profile(existing, user_obj)
         merged["id"] = uid_int
@@ -142,18 +143,61 @@ def cache_user_memory(user_obj: dict) -> dict:
     return {}
 
 
+async def save_registered_user(user_obj: dict):
+    if not user_obj or user_obj.get("is_bot"):
+        return
+    uid = user_obj.get("id") or user_obj.get("user_id")
+    if not uid:
+        return
+    try:
+        uid_int = int(uid)
+    except Exception:
+        return
+
+    was_registered = uid_int in config.active_users
+    prev = dict(config.user_id_cache.get(uid_int, {}))
+    merged = cache_user_memory(user_obj, is_registered=True)
+
+    changed = not was_registered or any(
+        prev.get(k) != merged.get(k)
+        for k in ("first_name", "last_name", "username", "language_code", "is_premium")
+    )
+    if not changed or not is_db_enabled():
+        return
+
+    now_ts = int(time.time())
+    payload = {
+        "id": uid_int,
+        "first_name": merged.get("first_name", ""),
+        "last_name": merged.get("last_name", ""),
+        "username": merged.get("username", ""),
+        "language_code": merged.get("language_code", ""),
+        "is_premium": merged.get("is_premium"),
+        "type": "private",
+        "updated_at": now_ts,
+    }
+    if not prev.get("joined_at"):
+        payload["joined_at"] = now_ts
+        merged["joined_at"] = now_ts
+    clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
+    await fb_request("PATCH", f"bot_users/{fb_key(uid_int)}", clean_payload)
+    if merged.get("username"):
+        uname_clean = fb_key(merged["username"].lower())
+        await fb_request("PUT", f"usernames/{uname_clean}", uid_int)
+
+
 async def save_user(user_obj: dict, log_to_group_text: str = ""):
     if not user_obj:
         return
     uid = user_obj.get("id") or user_obj.get("user_id")
     existing_db = {}
     if uid and int(uid) not in config.user_id_cache and is_db_enabled():
-        fetched = await fb_request("GET", f"users/{fb_key(uid)}")
+        fetched = await fb_request("GET", f"saved_profiles/{fb_key(uid)}")
         if isinstance(fetched, dict):
             existing_db = fetched
-            cache_user_memory(existing_db)
+            cache_user_memory(existing_db, is_registered=False)
 
-    merged = cache_user_memory({**existing_db, **user_obj})
+    merged = cache_user_memory({**existing_db, **user_obj}, is_registered=False)
     if uid and is_db_enabled():
         payload = {
             "id": int(uid),
@@ -170,7 +214,7 @@ async def save_user(user_obj: dict, log_to_group_text: str = ""):
             "updated_at": int(time.time()),
         }
         clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-        await fb_request("PATCH", f"users/{fb_key(uid)}", clean_payload)
+        await fb_request("PATCH", f"saved_profiles/{fb_key(uid)}", clean_payload)
         if merged.get("username"):
             uname_clean = fb_key(merged["username"].lower())
             await fb_request("PUT", f"usernames/{uname_clean}", int(uid))
@@ -183,6 +227,20 @@ async def save_user(user_obj: dict, log_to_group_text: str = ""):
             pass
 
 
+async def lookup_user_by_id(uid: int) -> dict:
+    if uid in config.user_id_cache:
+        return config.user_id_cache[uid]
+    if not is_db_enabled():
+        return None
+    data = await fb_request("GET", f"bot_users/{fb_key(uid)}")
+    if isinstance(data, dict):
+        return cache_user_memory(data, is_registered=True)
+    data = await fb_request("GET", f"saved_profiles/{fb_key(uid)}")
+    if isinstance(data, dict):
+        return cache_user_memory(data, is_registered=False)
+    return None
+
+
 async def lookup_user_by_username(target: str) -> dict:
     key = target.lower() if target.startswith("@") else f"@{target.lower()}"
     if key in config.username_cache:
@@ -192,20 +250,7 @@ async def lookup_user_by_username(target: str) -> dict:
     uname_clean = fb_key(key.lstrip("@"))
     uid = await fb_request("GET", f"usernames/{uname_clean}")
     if uid:
-        data = await fb_request("GET", f"users/{fb_key(uid)}")
-        if isinstance(data, dict):
-            return cache_user_memory(data)
-    return None
-
-
-async def lookup_user_by_id(uid: int) -> dict:
-    if uid in config.user_id_cache:
-        return config.user_id_cache[uid]
-    if not is_db_enabled():
-        return None
-    data = await fb_request("GET", f"users/{fb_key(uid)}")
-    if isinstance(data, dict):
-        return cache_user_memory(data)
+        return await lookup_user_by_id(int(uid))
     return None
 
 
@@ -267,14 +312,28 @@ async def load_initial_state():
         logger.info("FIREBASE_DB_URL not set; running with in-memory storage")
         return
 
-    users_data = await fb_request("GET", "users")
-    if isinstance(users_data, dict):
-        for _, u_obj in users_data.items():
-            if isinstance(u_obj, dict):
-                cache_user_memory(u_obj)
-        logger.info("Loaded %d users from Firebase RTDB", len(config.active_users))
+    bot_users_data, saved_data, stats_data = await asyncio.gather(
+        fb_request("GET", "bot_users"),
+        fb_request("GET", "saved_profiles"),
+        fb_request("GET", "stats/counters"),
+    )
 
-    stats_data = await fb_request("GET", "stats/counters")
+    if isinstance(saved_data, dict):
+        for _, p_obj in saved_data.items():
+            if isinstance(p_obj, dict):
+                cache_user_memory(p_obj, is_registered=False)
+
+    if isinstance(bot_users_data, dict):
+        for _, u_obj in bot_users_data.items():
+            if isinstance(u_obj, dict):
+                cache_user_memory(u_obj, is_registered=True)
+
+    logger.info(
+        "Loaded %d registered users and %d total cached profiles",
+        len(config.active_users),
+        len(config.user_id_cache),
+    )
+
     if isinstance(stats_data, dict):
         config.bot_stats["requests"] = max(config.bot_stats["requests"], int(stats_data.get("requests", 0)))
         config.bot_stats["tiktok_downloads"] = max(
