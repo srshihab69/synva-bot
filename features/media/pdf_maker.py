@@ -1,8 +1,10 @@
 import asyncio
 import html
 import io
+import os
 import time
 
+from fpdf import FPDF
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
 
@@ -13,6 +15,7 @@ from core.telegram_api import (
     download_tg_file_bytes,
     edit_message_text,
     format_size,
+    get_session,
     send_chat_action,
     send_file_bytes,
     send_message,
@@ -24,6 +27,10 @@ MAX_MERGE_PDFS = 20
 pdf_ui_state = {}
 pdf_user_locks = {}
 pdf_pro_sessions = {}
+
+_FONT_CACHE_DIR = "/tmp/synva_fonts"
+_BN_FONT_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansBengali/NotoSansBengali-Regular.ttf"
+_EN_FONT_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf"
 
 
 def get_pdf_lock(user_id: int) -> asyncio.Lock:
@@ -50,6 +57,25 @@ def reset_pdf_ui(user_id: int) -> dict:
         if task and not task.done():
             task.cancel()
     return state
+
+
+async def _ensure_fonts() -> tuple:
+    os.makedirs(_FONT_CACHE_DIR, exist_ok=True)
+    bn_path = os.path.join(_FONT_CACHE_DIR, "NotoSansBengali-Regular.ttf")
+    en_path = os.path.join(_FONT_CACHE_DIR, "NotoSans-Regular.ttf")
+    session = get_session()
+    for url, path in ((_BN_FONT_URL, bn_path), (_EN_FONT_URL, en_path)):
+        if not os.path.exists(path) and session is not None:
+            try:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if len(data) > 10000:
+                            with open(path, "wb") as f:
+                                f.write(data)
+            except Exception:
+                pass
+    return (bn_path if os.path.exists(bn_path) else ""), (en_path if os.path.exists(en_path) else "")
 
 
 def _get_footer_font(size: int):
@@ -115,6 +141,92 @@ def images_to_pdf_bytes(images_bytes: list, footer_text: str = "") -> bytes:
     rest = pil_images[1:]
     first.save(buf, format="PDF", save_all=True, append_images=rest, quality=80)
     return buf.getvalue()
+
+
+def _clean_bmp(s: str) -> str:
+    return "".join(ch for ch in s if ord(ch) <= 0xFFFF)
+
+
+def _text_to_pdf_sync(text: str, theme: str, bn_font: str, en_font: str) -> tuple:
+    themes = {
+        "light": ((255, 255, 255), (24, 24, 27), (241, 245, 249), (100, 116, 139)),
+        "dark": ((15, 23, 42), (241, 245, 249), (30, 41, 59), (148, 163, 184)),
+        "cream": ((253, 248, 238), (41, 37, 36), (242, 234, 218), (120, 113, 108)),
+    }
+    bg_col, fg_col, code_bg, muted_col = themes.get(theme, themes["light"])
+
+    class ThemedPDF(FPDF):
+        def header(self):
+            self.set_fill_color(*bg_col)
+            self.rect(0, 0, self.w, self.h, style="F")
+
+        def footer(self):
+            self.set_y(-14)
+            self.set_text_color(*muted_col)
+            self.set_font("MainEn", size=9)
+            self.cell(0, 8, f"Powered by {config.BOT_NAME}   |   Page {self.page_no()}/{{nb}}", align="C")
+
+    pdf = ThemedPDF(format="A4", unit="mm")
+    pdf.alias_nb_pages()
+    pdf.set_margins(16, 16, 16)
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.set_text_shaping(True)
+
+    fallback_ttf = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    main_en = en_font if en_font else (bn_font or fallback_ttf)
+    main_bn = bn_font if bn_font else main_en
+
+    pdf.add_font("MainEn", fname=main_en)
+    if main_bn != main_en:
+        pdf.add_font("MainBn", fname=main_bn)
+        pdf.set_fallback_fonts(["MainEn"])
+        active_font = "MainBn"
+    else:
+        active_font = "MainEn"
+
+    pdf.add_page()
+    pdf.set_font(active_font, size=11)
+    pdf.set_text_color(*fg_col)
+
+    cleaned = _clean_bmp(text)
+    in_code = False
+    for raw_line in cleaned.splitlines():
+        line = raw_line.rstrip()
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            pdf.ln(2)
+            continue
+
+        if in_code:
+            pdf.set_fill_color(*code_bg)
+            pdf.set_font(active_font, size=9.5)
+            pdf.multi_cell(0, 6, line or " ", fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(active_font, size=11)
+            continue
+
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            lvl = len(stripped) - len(stripped.lstrip("#"))
+            heading = stripped.lstrip("# ").replace("**", "")
+            hsize = 16 if lvl == 1 else (14 if lvl == 2 else 12.5)
+            pdf.ln(2)
+            pdf.set_font(active_font, size=hsize)
+            pdf.multi_cell(0, 8, heading, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font(active_font, size=11)
+            pdf.ln(1)
+            continue
+
+        if not stripped:
+            pdf.ln(4)
+            continue
+
+        clean_ln = stripped.replace("**", "")
+        if clean_ln.startswith("- ") or clean_ln.startswith("* "):
+            clean_ln = "• " + clean_ln[2:]
+        pdf.multi_cell(0, 6.8, clean_ln, new_x="LMARGIN", new_y="NEXT")
+
+    out_bytes = bytes(pdf.output())
+    return out_bytes, pdf.page_no()
 
 
 def _merge_pdfs_sync(pdf_bytes_list: list) -> tuple:
@@ -247,18 +359,110 @@ def _is_pdf_doc(doc: dict) -> bool:
     return mime == "application/pdf" or fname.endswith(".pdf")
 
 
+def _is_text_file_doc(doc: dict) -> bool:
+    if not doc or not doc.get("file_id"):
+        return False
+    fsize = doc.get("file_size") or 0
+    if fsize > 256 * 1024:
+        return False
+    mime = str(doc.get("mime_type") or "").lower()
+    fname = str(doc.get("file_name") or "").lower()
+    return mime.startswith("text/") or fname.endswith((".txt", ".md", ".py", ".json", ".csv", ".log"))
+
+
 def _pro_pdf_menu_markup() -> dict:
     return {
         "inline_keyboard": [
-            [{"text": "📸 Photos → PDF", "callback_data": "pdf_pro_mode:photos", "style": "success"}],
+            [
+                {"text": "📸 Photos→PDF", "callback_data": "pdf_pro_mode:photos", "style": "success"},
+                {"text": "📝 Text→PDF", "callback_data": "pdf_pro_mode:tpdf", "style": "success"},
+            ],
             [{"text": "📑 Merge PDFs", "callback_data": "pdf_pro_mode:merge", "style": "primary"}],
             [
-                {"text": "🔐 Lock PDF", "callback_data": "pdf_pro_mode:lock", "style": "primary"},
-                {"text": "🔓 Unlock PDF", "callback_data": "pdf_pro_mode:unlock", "style": "primary"},
+                {"text": "🔐 Lock", "callback_data": "pdf_pro_mode:lock", "style": "primary"},
+                {"text": "🔓 Unlock", "callback_data": "pdf_pro_mode:unlock", "style": "primary"},
             ],
             [{"text": "❌ Cancel", "callback_data": "pdf_pro_cancel", "style": "danger"}],
         ]
     }
+
+
+async def start_text_to_pdf(chat_id: int, msg_id: int, user_id: int, prefill_text: str = ""):
+    await mode_manager.clear_all_modes(chat_id, user_id)
+    res = await send_message(
+        chat_id,
+        (
+            f"<blockquote>📝 <b>{config.BOT_NAME} • Text to PDF</b></blockquote>\n"
+            f"<blockquote>Choose your document theme below (supports Bengali, English, Markdown &amp; Code):</blockquote>"
+        ),
+        parse_mode="HTML",
+        reply_markup={
+            "inline_keyboard": [
+                [
+                    {"text": "📄 Classic", "callback_data": "pdf_pro_tpdf_th:light", "style": "success"},
+                    {"text": "🌙 Dark", "callback_data": "pdf_pro_tpdf_th:dark", "style": "primary"},
+                ],
+                [{"text": "📜 Warm Cream", "callback_data": "pdf_pro_tpdf_th:cream", "style": "primary"}],
+                [{"text": "❌ Cancel", "callback_data": "pdf_pro_cancel", "style": "danger"}],
+            ]
+        },
+        reply_to_message_id=msg_id,
+    )
+    pdf_pro_sessions[user_id] = {
+        "mode": "awaiting_tpdf_theme",
+        "theme": "light",
+        "pending_text": prefill_text[:30000],
+        "files": [],
+        "file_id": "",
+        "prompt_msg_id": res["result"]["message_id"] if (res and res.get("ok")) else None,
+        "status_msg_id": None,
+    }
+
+
+async def _generate_text_pdf_file(chat_id: int, msg_id: int, text: str, theme: str, reuse_msg_id: int = None):
+    init_html = f"<blockquote>📝 <b>Building PDF...</b></blockquote>\n<blockquote><code>⠋</code> <code>{build_percent_bar(30, 100)}</code> <b>30%</b></blockquote>"
+    if reuse_msg_id:
+        prog_id = reuse_msg_id
+        try:
+            await edit_message_text(chat_id, prog_id, init_html, parse_mode="HTML")
+        except Exception:
+            prog_id = None
+    else:
+        res = await send_message(chat_id, init_html, parse_mode="HTML", reply_to_message_id=msg_id)
+        prog_id = res["result"]["message_id"] if (res and res.get("ok")) else None
+
+    await send_chat_action(chat_id, "upload_document")
+    bn_font, en_font = await _ensure_fonts()
+    pdf_bytes, pages = await asyncio.to_thread(_text_to_pdf_sync, text, theme, bn_font, en_font)
+
+    if prog_id:
+        try:
+            await edit_message_text(
+                chat_id,
+                prog_id,
+                f"<blockquote>📄 <b>PDF Ready ({pages} pages)</b></blockquote>\n<blockquote><code>✓</code> <code>{build_percent_bar(100, 100)}</code> <b>100%</b></blockquote>",
+                parse_mode="HTML",
+            )
+            await asyncio.sleep(0.25)
+            await delete_message(chat_id, prog_id)
+        except Exception:
+            pass
+
+    await send_file_bytes(
+        "sendDocument",
+        "document",
+        chat_id,
+        pdf_bytes,
+        f"{config.BOT_NAME}_Document.pdf",
+        "application/pdf",
+        caption=(
+            f"<blockquote>📝 <b>Text PDF Ready</b></blockquote>\n"
+            f"<blockquote>┌─ 📄 Pages: <code>{pages}</code>\n"
+            f"└─ 📦 Size: <code>{html.escape(format_size(len(pdf_bytes)))}</code></blockquote>"
+        ),
+        reply_to_message_id=None if reuse_msg_id else msg_id,
+        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+    )
 
 
 async def start_pdf_mode(chat_id: int, msg_id: int, user_id: int, msg: dict = None):
@@ -281,15 +485,15 @@ async def start_pdf_mode(chat_id: int, msg_id: int, user_id: int, msg: dict = No
         }
         res = await send_message(
             chat_id,
-            "<blockquote>📄 <b>Pro PDF Studio</b></blockquote>\n<blockquote>Choose an action for this PDF file:</blockquote>",
+            "<blockquote>📄 <b>Pro PDF Studio</b></blockquote>\n<blockquote>Choose an action for this PDF document below:</blockquote>",
             parse_mode="HTML",
             reply_markup={
                 "inline_keyboard": [
                     [
-                        {"text": "🔐 Lock PDF", "callback_data": "pdf_pro_doc:lock", "style": "primary"},
-                        {"text": "🔓 Unlock PDF", "callback_data": "pdf_pro_doc:unlock", "style": "primary"},
+                        {"text": "🔐 Lock", "callback_data": "pdf_pro_doc:lock", "style": "primary"},
+                        {"text": "🔓 Unlock", "callback_data": "pdf_pro_doc:unlock", "style": "primary"},
                     ],
-                    [{"text": "📑 Merge More PDFs", "callback_data": "pdf_pro_doc:merge", "style": "success"}],
+                    [{"text": "📑 Merge PDFs", "callback_data": "pdf_pro_doc:merge", "style": "success"}],
                     [{"text": "❌ Cancel", "callback_data": "pdf_pro_cancel", "style": "danger"}],
                 ]
             },
@@ -304,7 +508,7 @@ async def start_pdf_mode(chat_id: int, msg_id: int, user_id: int, msg: dict = No
         chat_id,
         (
             f"<blockquote>📄 <b>{config.BOT_NAME} • Pro PDF Studio</b></blockquote>\n"
-            f"<blockquote>Select a PDF tool below:</blockquote>"
+            f"<blockquote>Create PDFs from Photos or Text, Merge multiple PDFs, or Lock/Unlock files:</blockquote>"
         ),
         parse_mode="HTML",
         reply_markup=_pro_pdf_menu_markup(),
@@ -411,6 +615,24 @@ async def handle_pro_message(chat_id: int, msg: dict, user_id: int, text: str) -
     sess = pdf_pro_sessions[user_id]
     mode = sess.get("mode")
     msg_id = msg["message_id"]
+
+    if mode == "awaiting_tpdf_text":
+        tpdf_text = text.strip()
+        if not tpdf_text and _is_text_file_doc(msg.get("document")):
+            raw_doc = await download_tg_file_bytes(msg["document"]["file_id"], max_bytes=256 * 1024)
+            if raw_doc:
+                tpdf_text = raw_doc.decode("utf-8", errors="replace")[:30000]
+        if not tpdf_text:
+            return False
+        theme = sess.get("theme") or "light"
+        if sess.get("prompt_msg_id"):
+            try:
+                await delete_message(chat_id, sess["prompt_msg_id"])
+            except Exception:
+                pass
+        pdf_pro_sessions.pop(user_id, None)
+        await _generate_text_pdf_file(chat_id, msg_id, tpdf_text, theme)
+        return True
 
     if mode == "awaiting_merge_pdfs" and _is_pdf_doc(msg.get("document")):
         fsize = msg["document"].get("file_size") or 0
@@ -591,6 +813,32 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         await delete_message(chat_id, msg_id)
         return True
 
+    if data.startswith("pdf_pro_tpdf_th:"):
+        theme = data.split(":", 1)[1]
+        sess = pdf_pro_sessions.get(user_id) or {}
+        pending = sess.get("pending_text") or ""
+        await answer_callback_query(cq["id"], f"✅ {theme.title()}", show_alert=False)
+        if pending:
+            pdf_pro_sessions.pop(user_id, None)
+            await _generate_text_pdf_file(chat_id, msg_id, pending, theme, reuse_msg_id=msg_id)
+            return True
+        await edit_message_text(
+            chat_id,
+            msg_id,
+            f"<blockquote>📝 <b>Theme: {html.escape(theme.title())}</b></blockquote>\n<blockquote>✍️ Send any text, Markdown, or .txt/.md file now to generate your PDF!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "pdf_pro_cancel", "style": "danger"}]]},
+        )
+        pdf_pro_sessions[user_id] = {
+            "mode": "awaiting_tpdf_text",
+            "theme": theme,
+            "files": [],
+            "file_id": "",
+            "prompt_msg_id": msg_id,
+            "status_msg_id": None,
+        }
+        return True
+
     if data.startswith("pdf_pro_mode:"):
         sub = data.split(":", 1)[1]
         await answer_callback_query(cq["id"], "", show_alert=False)
@@ -599,6 +847,10 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         except Exception:
             pass
         pdf_pro_sessions.pop(user_id, None)
+
+        if sub == "tpdf":
+            await start_text_to_pdf(chat_id, None, user_id)
+            return True
 
         if sub == "photos":
             await mode_manager.clear_all_modes(chat_id, user_id)
