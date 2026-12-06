@@ -746,6 +746,7 @@ async def handle_media_and_entities_inspection(
         m_type = ""
         m_extra = ""
         size_str = "N/A"
+        is_pdf_doc = False
 
         if msg.get("photo"):
             file_obj = msg["photo"][-1]
@@ -791,6 +792,8 @@ async def handle_media_and_entities_inspection(
             fsize = file_obj.get("file_size") or 0
             size_str = f"{round(fsize / (1024 * 1024), 2)} MB" if fsize >= 1024 * 1024 else (f"{round(fsize / 1024, 2)} KB" if fsize else "N/A")
             mime = html.escape(file_obj.get("mime_type") or "unknown")
+            fname_low = str(file_obj.get("file_name") or "").lower()
+            is_pdf_doc = str(file_obj.get("mime_type") or "").lower() == "application/pdf" or fname_low.endswith(".pdf")
             m_extra = (
                 f"\n├─ 📛 Name: <code>{html.escape(file_obj.get('file_name') or 'Document')}</code>"
                 f"\n├─ 🧩 MIME: <code>{mime}</code>"
@@ -865,8 +868,46 @@ async def handle_media_and_entities_inspection(
             copy_row.append(c_lnk)
         if copy_row:
             inline_buttons.append(copy_row)
-        if file_type_name == "sticker" and payload_id and not (file_obj.get("is_animated") or file_obj.get("is_video")):
-            inline_buttons.append([{"text": "🖼️ Convert to PNG", "callback_data": f"st_png:{payload_id}", "style": "success"}])
+
+        if payload_id:
+            if file_type_name == "photo":
+                inline_buttons.append([
+                    {"text": "🎭 Sticker", "callback_data": f"img_stk:{payload_id}", "style": "primary"},
+                    {"text": "📄 PDF", "callback_data": f"pdf_pro_act:one:{payload_id}", "style": "primary"},
+                ])
+                inline_buttons.append([
+                    {"text": "🗜️ Compress", "callback_data": f"img_menu:{payload_id}", "style": "success"},
+                    {"text": "📝 Get Text", "callback_data": f"act_ocr:{payload_id}", "style": "success"},
+                ])
+            elif file_type_name in ("video", "gif"):
+                inline_buttons.append([
+                    {"text": "🎞️ HD GIF", "callback_data": f"gif_act:{payload_id}", "style": "primary"},
+                    {"text": "🎵 Get MP3", "callback_data": f"av_act:mp3:{payload_id}", "style": "success"},
+                ])
+                inline_buttons.append([
+                    {"text": "🌙 Slowed", "callback_data": f"av_act:reverb:{payload_id}", "style": "primary"},
+                    {"text": "🔇 Mute", "callback_data": f"av_act:mute:{payload_id}", "style": "primary"},
+                ])
+            elif file_type_name in ("audio", "voice"):
+                inline_buttons.append([
+                    {"text": "🌙 Slowed", "callback_data": f"av_act:reverb:{payload_id}", "style": "success"},
+                    {"text": "📝 Transcribe", "callback_data": f"act_stt:{payload_id}", "style": "success"},
+                ])
+                inline_buttons.append([
+                    {"text": "🎙️ Voice", "callback_data": f"av_act:voice:{payload_id}", "style": "primary"},
+                    {"text": "⚡ Nightcore", "callback_data": f"av_act:nightcore:{payload_id}", "style": "primary"},
+                ])
+            elif is_pdf_doc:
+                inline_buttons.append([
+                    {"text": "🔐 Lock PDF", "callback_data": f"pdf_pro_act:lock:{payload_id}", "style": "primary"},
+                    {"text": "🔓 Unlock", "callback_data": f"pdf_pro_act:unlock:{payload_id}", "style": "primary"},
+                ])
+                inline_buttons.append([
+                    {"text": "📑 Merge PDF", "callback_data": f"pdf_pro_act:merge:{payload_id}", "style": "success"},
+                ])
+            elif file_type_name == "sticker" and not (file_obj.get("is_animated") or file_obj.get("is_video")):
+                inline_buttons.append([{"text": "🖼️ Convert to PNG", "callback_data": f"st_png:{payload_id}", "style": "success"}])
+
         if share_deep_link:
             inline_buttons.append([{"text": "📤 Share Link", "switch_inline_query": share_deep_link, "style": "primary"}])
         if payload_id:
