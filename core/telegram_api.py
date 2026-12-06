@@ -176,10 +176,13 @@ async def send_file_bytes(
     caption: str = "",
     reply_to_message_id: int = None,
     reply_markup: dict = None,
+    thumbnail_bytes: bytes = None,
 ):
     form = aiohttp.FormData()
     form.add_field("chat_id", str(chat_id))
     form.add_field(field, data_bytes, filename=filename, content_type=content_type)
+    if thumbnail_bytes:
+        form.add_field("thumbnail", thumbnail_bytes, filename="thumb.jpg", content_type="image/jpeg")
     if caption:
         form.add_field("caption", caption)
         form.add_field("parse_mode", "HTML")
