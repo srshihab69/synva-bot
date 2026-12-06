@@ -1,24 +1,22 @@
 import asyncio
 import base64
-import datetime
 import html
 import logging
 import re
 import time
 import uuid
 
+import aiohttp
+
 from core import config, database, mode_manager
 from core.telegram_api import (
     answer_callback_query,
-    delete_message,
     download_tg_file_bytes,
     edit_message_reply_markup,
     edit_message_text,
     get_session,
-    reply_params,
     send_chat_action,
     send_message,
-    tg_api,
 )
 from features.ai import limit
 from security.sanitizer import redact_secret, sanitize_ai_output
@@ -28,12 +26,10 @@ logger = logging.getLogger("synva")
 ai_sessions = {}
 ai_threads_cache = {}
 ai_prefs_cache = {}
-_dev_usage_cache = {}
-_dev_profile_cache = {"data": None, "ts": 0.0}
+_working_model_cache = {"primary": "", "backup": ""}
 
 MAX_SAVED_THREADS = 3
-DEV_USERNAME = "sr_nirob"
-_BD_TZ = datetime.timezone(datetime.timedelta(hours=6))
+_AI_TIMEOUT = aiohttp.ClientTimeout(total=25)
 
 _TEXT_DOC_EXTS = (
     ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".html", ".htm", ".css",
@@ -43,18 +39,8 @@ _TEXT_DOC_EXTS = (
 
 _PREF_TAG_RE = re.compile(r"\[\[(SET_NICK|SET_PERSONA|CLEAR_NICK|CLEAR_PERSONA)(?::([^\]]*))?\]\]")
 
-_CREATOR_PATTERNS = (
-    re.compile(r"\b(who\s+(made|created|built|developed|owns|coded|programmed)\s+(you|synva|this))\b", re.I),
-    re.compile(r"\b(your\s+(creator|developer|dev|maker|owner|founder|admin|author|boss))\b", re.I),
-    re.compile(r"\b(tomak[ae]?|toke|apnak[ae]?|synva[- ]?k[ae]?)\s+(k|ke)\s+(banai|baniy|toiri|create|make|develop)", re.I),
-    re.compile(r"\b(ke\s+(banai|baniy|toiri|create|make|develop)|baniyeche|banaiche|banailo)\b", re.I),
-    re.compile(r"\b(developer\s+k|dev\s+k|owner\s+k|admin\s+k|creator\s+k|malik\s+k)\b", re.I),
-    re.compile(r"(কে\s*(বানিয়েছে|বানাইছে|বানালো|তৈরি\s*করেছে|বানাল)|ডেভেলপার\s*কে|মালিক\s*কে|তৈরি\s*করেছে\s*কে|স্রষ্টা\s*কে)", re.I),
-    re.compile(r"@?sr_nirob", re.I),
-)
-
 AI_SYSTEM_PROMPT = (
-    f"You are {config.AI_NAME}, a highly intelligent, natural, warm, and capable AI assistant built into {config.BOT_NAME}. "
+    f"You are {config.AI_NAME}, a highly intelligent, natural, warm, and capable AI assistant built by {config.BOT_NAME}. "
     f"If asked your name, who you are, or what AI this is, ALWAYS state clearly that your name is {config.AI_NAME}. "
     "Never mention Gemini, Google, Groq, OpenAI, or any third-party AI provider name. "
     "Communicate naturally, clearly, and effortlessly just like ChatGPT: helpful, polite, articulate, and engaging. "
@@ -119,138 +105,6 @@ def _estimate_reg_date(uid) -> str:
     year = int(val)
     month_idx = min(11, max(0, int((val - year) * 12)))
     return f"~{months[month_idx]} {year}"
-
-
-def _is_creator_query(text: str) -> bool:
-    if not text:
-        return False
-    return any(p.search(text) for p in _CREATOR_PATTERNS)
-
-
-async def _consume_dev_tier(user_id: int) -> str:
-    date_key = datetime.datetime.now(_BD_TZ).strftime("%Y-%m-%d")
-    mem_key = f"{date_key}:{user_id}"
-
-    count = _dev_usage_cache.get(mem_key)
-    if count is None:
-        count = 0
-        if database.is_db_enabled():
-            fetched = await database.fb_request("GET", f"ai_dev_views/{date_key}/{database.fb_key(user_id)}")
-            if isinstance(fetched, dict):
-                count = int(fetched.get("count") or 0)
-            elif isinstance(fetched, int):
-                count = fetched
-
-    count += 1
-    if len(_dev_usage_cache) > 5000:
-        _dev_usage_cache.clear()
-    _dev_usage_cache[mem_key] = count
-
-    if database.is_db_enabled():
-        await database.fb_request("PUT", f"ai_dev_views/{date_key}/{database.fb_key(user_id)}", {"count": count})
-
-    if count <= 2:
-        return "full"
-    if count <= 7:
-        return "brief"
-    return "company"
-
-
-async def _fetch_dev_profile() -> dict:
-    now = time.time()
-    if _dev_profile_cache["data"] and now - _dev_profile_cache["ts"] < 1800:
-        return _dev_profile_cache["data"]
-
-    target = f"@{DEV_USERNAME}"
-    cached = await database.lookup_user_by_username(target) or {}
-    chat_res = await tg_api("getChat", {"chat_id": target})
-    chat_info = chat_res.get("result", {}) if (chat_res and chat_res.get("ok")) else {}
-
-    dev_id = chat_info.get("id") or cached.get("id") or cached.get("user_id")
-    if not dev_id and config.ADMIN_IDS:
-        dev_id = next(iter(config.ADMIN_IDS))
-
-    if dev_id and not chat_info:
-        res2 = await tg_api("getChat", {"chat_id": dev_id})
-        if res2 and res2.get("ok"):
-            chat_info = res2.get("result", {})
-
-    first_name = chat_info.get("first_name") or cached.get("first_name") or "SR"
-    last_name = chat_info.get("last_name") or cached.get("last_name") or "Nirob"
-    full_name = f"{first_name} {last_name}".strip()
-    username = chat_info.get("username") or cached.get("username") or DEV_USERNAME
-    bio = chat_info.get("bio") or cached.get("bio") or ""
-
-    photo_id = ""
-    if chat_info.get("photo") and chat_info["photo"].get("big_file_id"):
-        photo_id = chat_info["photo"]["big_file_id"]
-    elif cached.get("photo_id"):
-        photo_id = cached["photo_id"]
-
-    if not photo_id and dev_id:
-        p_res = await tg_api("getUserProfilePhotos", {"user_id": dev_id, "limit": 1})
-        if p_res and p_res.get("ok"):
-            photos = p_res.get("result", {}).get("photos") or []
-            if photos and photos[0]:
-                photo_id = photos[0][-1].get("file_id") or ""
-
-    profile = {
-        "id": dev_id,
-        "name": full_name,
-        "username": username,
-        "bio": bio,
-        "photo_id": photo_id,
-    }
-    _dev_profile_cache["data"] = profile
-    _dev_profile_cache["ts"] = now
-    return profile
-
-
-def _build_dev_card(dev: dict) -> str:
-    id_line = f"├─ 🆔 Dev ID: <code>{dev['id']}</code>\n" if dev.get("id") else ""
-    bio_line = f"├─ 📝 Bio: <i>{html.escape(dev['bio'][:110])}</i>\n" if dev.get("bio") else ""
-    return (
-        f"<blockquote>👨‍💻 <b>{config.BOT_NAME} • Developer Info</b></blockquote>\n"
-        f"<blockquote>┌─ 👤 Name: <code>{html.escape(dev['name'])}</code>\n"
-        f"├─ 🏷️ Handle: @{html.escape(dev['username'])}\n"
-        f"{id_line}{bio_line}"
-        f"└─ ⚡ Role: <code>Creator &amp; Lead Developer</code></blockquote>"
-    )
-
-
-def _dev_and_ai_markup(username: str) -> dict:
-    return {
-        "inline_keyboard": [
-            [{"text": "👨‍💻 Chat with Dev", "url": f"https://t.me/{username}", "style": "success"}],
-            [
-                {"text": "🗂️ Saved Prompts", "callback_data": "ais_ai_prompts", "style": "primary"},
-                {"text": "🧹 Clear Memory", "callback_data": "ais_ai_clear_ask", "style": "primary"},
-            ],
-            [
-                {"text": "❌ Exit AI Chat", "callback_data": "ais_ai_exit", "style": "danger"},
-            ],
-        ]
-    }
-
-
-def _build_creator_instruction(tier: str) -> str:
-    if tier == "full":
-        return (
-            "\n\nCREATOR INQUIRY INSTRUCTION (THIS TURN ONLY): "
-            f"The user is asking who created or developed you. State clearly that your name is {config.AI_NAME} and you were created by developer @{DEV_USERNAME}. "
-            "Keep your explanation warm and concise because the full developer profile card and photo will be attached automatically."
-        )
-    if tier == "brief":
-        return (
-            "\n\nCREATOR INQUIRY INSTRUCTION (THIS TURN ONLY): "
-            f"The user is asking who created or developed you. State that your name is {config.AI_NAME} and give ONLY a brief, casual one-sentence mention that you were built by @{DEV_USERNAME}. "
-            "Do NOT write a detailed profile card or long biography."
-        )
-    return (
-        "\n\nCREATOR INQUIRY INSTRUCTION (THIS TURN ONLY): "
-        f"The user is asking who created or developed you. CRITICAL RULE: Do NOT mention @{DEV_USERNAME}, any developer handle, or any individual person's name. "
-        f"Instead, respond naturally that you are {config.AI_NAME}, developed by the {config.BOT_NAME} Company & Engineering Team as part of the {config.BOT_NAME} digital AI, voice, media, and security ecosystem."
-    )
 
 
 async def _hide_buttons(chat_id: int, message_id: int):
@@ -383,7 +237,7 @@ async def _apply_pref_tags(user_id: int, raw_reply: str) -> str:
             changed = True
 
     if changed:
-        await _save_user_prefs(user_id, prefs)
+        asyncio.create_task(_save_user_prefs(user_id, prefs))
 
     return _PREF_TAG_RE.sub("", raw_reply).strip()
 
@@ -443,9 +297,7 @@ def _build_cross_chat_context(threads: list, active_thread_id: str) -> str:
     return "\n\nSAVED PAST CHATS FOR MEMORY SEARCH:\n" + "\n\n".join(blocks)
 
 
-async def _build_sender_identity_context(sender: dict, user_id: int, saved_count: int) -> str:
-    cached = await database.lookup_user_by_id(user_id) or {}
-    prefs = await _load_user_prefs(user_id)
+def _format_identity_context(sender: dict, user_id: int, cached: dict, prefs: dict, quota: dict, saved_count: int) -> str:
     first_name = sender.get("first_name") or cached.get("first_name") or ""
     last_name = sender.get("last_name") or cached.get("last_name") or ""
     full_name = f"{first_name} {last_name}".strip() or "Unknown"
@@ -455,9 +307,8 @@ async def _build_sender_identity_context(sender: dict, user_id: int, saved_count
     prem_str = "Yes" if is_prem is True else ("No" if is_prem is False else "Unknown")
     bio = (cached.get("bio") or cached.get("description") or "")[:160]
     est_reg = cached.get("est_reg") or _estimate_reg_date(user_id)
-    u = await limit.get_usage(user_id)
-    ai_quota = "Unlimited (Admin)" if u["is_admin"] else f"{u['ai_used']}/{u['ai_limit']}"
-    tts_quota = "Unlimited (Admin)" if u["is_admin"] else f"{u['tts_used']}/{u['tts_limit']}"
+    ai_quota = "Unlimited (Admin)" if quota["is_admin"] else f"{quota['ai_used']}/{quota['ai_limit']}"
+    tts_quota = "Unlimited (Admin)" if quota["is_admin"] else f"{quota['tts_used']}/{quota['tts_limit']}"
 
     lines = [
         "\n\nVERIFIED SENDER PROFILE (STRICTLY PRIVATE TO THIS USER ONLY):",
@@ -522,12 +373,13 @@ async def _call_primary_ai(
         m
         for m in (
             config.GEMINI_MODEL,
+            _working_model_cache["primary"],
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-3.8-flash",
             "gemini-4-hydrogen",
             "gemini-4-neon",
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
             "gemini-3.6-flash",
-            "gemini-2.5-flash",
             "gemini-2.0-flash",
         )
         if m
@@ -537,7 +389,7 @@ async def _call_primary_ai(
     for model in dict.fromkeys(models):
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            async with session.post(url, json=payload, headers=headers) as resp:
+            async with session.post(url, json=payload, headers=headers, timeout=_AI_TIMEOUT) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     cands = data.get("candidates") or []
@@ -545,6 +397,7 @@ async def _call_primary_ai(
                         parts = cands[0].get("content", {}).get("parts") or []
                         reply = "".join(p.get("text", "") for p in parts).strip()
                         if reply:
+                            _working_model_cache["primary"] = model
                             return reply
                 elif resp.status in (400, 403, 404, 429, 500, 503):
                     err_body = await resp.text()
@@ -573,19 +426,30 @@ async def _call_backup_ai(history: list, system_prompt: str) -> str:
     for item in history:
         messages.append({"role": "assistant" if item["role"] == "assistant" else "user", "content": item["content"]})
 
-    models = [m for m in (config.GROQ_MODEL, "openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b") if m]
+    models = [
+        m
+        for m in (
+            config.GROQ_MODEL,
+            _working_model_cache["backup"],
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+        )
+        if m
+    ]
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
     for model in dict.fromkeys(models):
         try:
             payload = {"model": model, "messages": messages, "temperature": 0.65, "max_tokens": 4096}
-            async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers) as resp:
+            async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers, timeout=_AI_TIMEOUT) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     choices = data.get("choices") or []
                     if choices:
                         reply = (choices[0].get("message", {}).get("content") or "").strip()
                         if reply:
+                            _working_model_cache["backup"] = model
                             return reply
                 elif resp.status in (400, 404, 429, 500, 503):
                     logger.warning("Backup AI %s status %s", model, resp.status)
@@ -664,8 +528,11 @@ async def _extract_audio_part(m_obj: dict) -> tuple:
 async def start_ai_chat(chat_id: int, msg_id: int, user_id: int):
     await mode_manager.clear_all_modes(chat_id, user_id)
 
-    threads = await _load_user_threads(user_id)
-    prefs = await _load_user_prefs(user_id)
+    threads, prefs, u = await asyncio.gather(
+        _load_user_threads(user_id),
+        _load_user_prefs(user_id),
+        limit.get_usage(user_id),
+    )
     active_thread_id = uuid.uuid4().hex[:8]
     sess = {
         "thread_id": active_thread_id,
@@ -674,7 +541,6 @@ async def start_ai_chat(chat_id: int, msg_id: int, user_id: int):
     }
     ai_sessions[user_id] = sess
 
-    u = await limit.get_usage(user_id)
     quota_line = ""
     if not u["is_admin"]:
         quota_line = f"\n├─ 📊 Daily Limit: <code>{u['ai_used']}/{u['ai_limit']}</code>"
@@ -925,16 +791,23 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         )
         return True
 
-    if sess.get("last_btn_msg_id"):
-        await _hide_buttons(chat_id, sess["last_btn_msg_id"])
-        sess["last_btn_msg_id"] = None
+    old_btn_id = sess.get("last_btn_msg_id")
+    sess["last_btn_msg_id"] = None
+    if old_btn_id:
+        asyncio.create_task(_hide_buttons(chat_id, old_btn_id))
 
-    await send_chat_action(chat_id, "typing")
-    wait_res = await send_message(
-        chat_id,
-        "<code>⠋</code> <b>Thinking.</b>",
-        parse_mode="HTML",
-        reply_to_message_id=msg_id,
+    wait_res, threads, cached, prefs, quota, _ = await asyncio.gather(
+        send_message(
+            chat_id,
+            "<code>⠋</code> <b>Thinking.</b>",
+            parse_mode="HTML",
+            reply_to_message_id=msg_id,
+        ),
+        _load_user_threads(user_id),
+        database.lookup_user_by_id(user_id),
+        _load_user_prefs(user_id),
+        limit.get_usage(user_id),
+        send_chat_action(chat_id, "typing"),
     )
     wait_id = wait_res["result"]["message_id"] if (wait_res and wait_res.get("ok")) else None
 
@@ -946,7 +819,7 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         i = 0
         while not stop_anim.is_set() and wait_id:
             try:
-                await asyncio.wait_for(stop_anim.wait(), timeout=0.9)
+                await asyncio.wait_for(stop_anim.wait(), timeout=1.2)
                 break
             except asyncio.TimeoutError:
                 i += 1
@@ -954,22 +827,15 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
                 d = dots[i % len(dots)]
                 try:
                     await edit_message_text(chat_id, wait_id, f"<code>{f}</code> <b>Thinking{d}</b>", parse_mode="HTML")
-                    if i % 4 == 0:
+                    if i % 3 == 0:
                         await send_chat_action(chat_id, "typing")
                 except Exception:
                     pass
 
     anim_task = asyncio.create_task(_animate_thinking())
-
-    creator_tier = ""
-    if _is_creator_query(text):
-        creator_tier = await _consume_dev_tier(user_id)
-
-    threads = await _load_user_threads(user_id)
     cross_ctx = _build_cross_chat_context(threads, sess["thread_id"])
-    identity_ctx = await _build_sender_identity_context(sender, user_id, len(threads))
-    creator_ctx = _build_creator_instruction(creator_tier) if creator_tier else ""
-    full_system = AI_SYSTEM_PROMPT + identity_ctx + cross_ctx + creator_ctx
+    identity_ctx = _format_identity_context(sender, user_id, cached or {}, prefs, quota, len(threads))
+    full_system = AI_SYSTEM_PROMPT + identity_ctx + cross_ctx
 
     history = list(sess["history"][-14:])
     history.append({"role": "user", "content": user_prompt})
@@ -992,9 +858,6 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         return True
 
     reply_text = await _apply_pref_tags(user_id, raw_reply)
-    if creator_tier == "company":
-        reply_text = re.sub(r"@?sr_nirob", f"{config.BOT_NAME} Team", reply_text, flags=re.I)
-
     saved_user_entry = (history_label or user_prompt)[:1200]
     sess["history"].append({"role": "user", "content": saved_user_entry})
     sess["history"].append({"role": "assistant", "content": reply_text})
@@ -1015,74 +878,7 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
             "updated_at": int(time.time()),
         }
     threads.insert(0, thread_obj)
-    await _save_user_threads(user_id, threads)
-
-    if creator_tier == "full":
-        dev = await _fetch_dev_profile()
-        dev_card = _build_dev_card(dev)
-        dev_kb = _dev_and_ai_markup(dev["username"])
-        ai_html = f"<blockquote>🤖 <b>{config.AI_NAME}</b></blockquote>\n" + md_to_tg_html(reply_text)
-        combined_caption = f"{ai_html}\n\n{dev_card}"
-
-        if dev.get("photo_id") and len(combined_caption) <= 1000:
-            if wait_id:
-                await delete_message(chat_id, wait_id)
-            await send_chat_action(chat_id, "upload_photo")
-            p_res = await tg_api(
-                "sendPhoto",
-                {
-                    "chat_id": chat_id,
-                    "photo": dev["photo_id"],
-                    "caption": combined_caption,
-                    "parse_mode": "HTML",
-                    "reply_parameters": reply_params(msg_id),
-                    "reply_markup": dev_kb,
-                },
-            )
-            if p_res and p_res.get("ok"):
-                sess["last_btn_msg_id"] = p_res["result"]["message_id"]
-                return True
-
-        md_chunks = _split_markdown_chunks(reply_text, limit_len=3200)
-        for idx, chunk in enumerate(md_chunks):
-            header = f"<blockquote>🤖 <b>{config.AI_NAME}</b></blockquote>\n" if idx == 0 else ""
-            formatted = header + md_to_tg_html(chunk)
-            if idx == 0 and wait_id:
-                res = await edit_message_text(chat_id, wait_id, formatted, parse_mode="HTML")
-                if not res or not res.get("ok"):
-                    await edit_message_text(chat_id, wait_id, f"{config.AI_NAME}:\n\n{chunk[:3800]}", parse_mode="")
-            else:
-                res = await send_message(chat_id, formatted, parse_mode="HTML", reply_to_message_id=msg_id)
-                if not res or not res.get("ok"):
-                    await send_message(chat_id, chunk[:3800], parse_mode="", reply_to_message_id=msg_id)
-
-        if dev.get("photo_id"):
-            await send_chat_action(chat_id, "upload_photo")
-            p_res = await tg_api(
-                "sendPhoto",
-                {
-                    "chat_id": chat_id,
-                    "photo": dev["photo_id"],
-                    "caption": dev_card,
-                    "parse_mode": "HTML",
-                    "reply_parameters": reply_params(msg_id),
-                    "reply_markup": dev_kb,
-                },
-            )
-            if p_res and p_res.get("ok"):
-                sess["last_btn_msg_id"] = p_res["result"]["message_id"]
-                return True
-
-        card_res = await send_message(
-            chat_id,
-            dev_card,
-            parse_mode="HTML",
-            reply_markup=dev_kb,
-            reply_to_message_id=msg_id,
-        )
-        if card_res and card_res.get("ok"):
-            sess["last_btn_msg_id"] = card_res["result"]["message_id"]
-        return True
+    asyncio.create_task(_save_user_threads(user_id, threads))
 
     reply_kb = _ai_three_buttons()
     md_chunks = _split_markdown_chunks(reply_text, limit_len=3200)
