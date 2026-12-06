@@ -486,6 +486,101 @@ async def ask_synva_ai(
     return ""
 
 
+async def handle_quick_ai_action(chat_id: int, msg_id: int, user_id: int, payload_id: str, action: str):
+    media_item = await database.get_media(payload_id)
+    if not media_item or not media_item.get("fileId"):
+        await send_message(
+            chat_id,
+            "<blockquote>⚠️ <b>Media expired.</b> Please send the file again.</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+        return
+
+    allowed, used, lim = await limit.check_and_consume(user_id, "ai")
+    if not allowed:
+        await send_message(
+            chat_id,
+            f"<blockquote>⚠️ <b>Daily AI Limit Reached ({used}/{lim})</b></blockquote>\n<blockquote>Please try again tomorrow!</blockquote>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
+        )
+        return
+
+    wait_label = "Extracting text" if action == "ocr" else "Transcribing audio"
+    wait_res = await send_message(
+        chat_id,
+        f"<code>⠋</code> <b>{wait_label}.</b>",
+        parse_mode="HTML",
+        reply_to_message_id=msg_id,
+    )
+    wait_id = wait_res["result"]["message_id"] if (wait_res and wait_res.get("ok")) else None
+
+    stop_anim = asyncio.Event()
+
+    async def _animate():
+        frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        dots = [".", "..", "..."]
+        i = 0
+        while not stop_anim.is_set() and wait_id:
+            try:
+                await asyncio.wait_for(stop_anim.wait(), timeout=1.1)
+                break
+            except asyncio.TimeoutError:
+                i += 1
+                f = frames[i % len(frames)]
+                d = dots[i % len(dots)]
+                try:
+                    await edit_message_text(chat_id, wait_id, f"<code>{f}</code> <b>{wait_label}{d}</b>", parse_mode="HTML")
+                except Exception:
+                    pass
+
+    anim_task = asyncio.create_task(_animate())
+    extracted = ""
+    try:
+        raw = await download_tg_file_bytes(media_item["fileId"], max_bytes=15 * 1024 * 1024)
+        if raw:
+            if action == "ocr":
+                sys_p = f"You are {config.AI_NAME} OCR engine. Extract all visible text from the image accurately, preserving structure and line breaks. Return only the extracted text."
+                usr_p = "Extract all text from this image cleanly."
+                mime = "image/jpeg"
+            else:
+                sys_p = f"You are {config.AI_NAME} transcription engine. Transcribe this voice or audio accurately in its original language, followed by a brief 2-3 bullet summary."
+                usr_p = "Transcribe and summarize this audio."
+                mime = "audio/ogg" if media_item.get("fileType") == "voice" else "audio/mpeg"
+            extracted = await ask_synva_ai(
+                [{"role": "user", "content": usr_p}],
+                sys_p,
+                media_parts=[(mime, raw)],
+            )
+    finally:
+        stop_anim.set()
+        await anim_task
+
+    if not extracted:
+        err_html = "<blockquote>❌ Could not process this file right now. Try again later.</blockquote>"
+        if wait_id:
+            await edit_message_text(chat_id, wait_id, err_html, parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]})
+        return
+
+    extracted = extracted[:3600]
+    title = "📝 Extracted Text (OCR)" if action == "ocr" else "📝 Voice Transcript"
+    if len(extracted) <= 256:
+        body_html = f"<blockquote>{html.escape(extracted)}</blockquote>"
+        kb = {"inline_keyboard": [[{"text": "Copy", "copy_text": {"text": extracted}, "style": "success"}], [config.CLOSE_BUTTON]]}
+    else:
+        body_html = f'<pre><code class="language-text">{html.escape(extracted)}</code></pre>'
+        kb = {"inline_keyboard": [[config.CLOSE_BUTTON]]}
+
+    final_html = f"<blockquote><b>{title}</b></blockquote>\n{body_html}"
+    if wait_id:
+        await edit_message_text(chat_id, wait_id, final_html, parse_mode="HTML", reply_markup=kb)
+    else:
+        await send_message(chat_id, final_html, parse_mode="HTML", reply_markup=kb, reply_to_message_id=msg_id)
+
+
 def _ai_three_buttons() -> dict:
     return {
         "inline_keyboard": [
