@@ -1,14 +1,20 @@
 import asyncio
 import html
+import io
 import math
+import os
 import time
+
+from PIL import Image
 
 from core import config, database
 from core.telegram_api import edit_message_text, format_uptime, get_session, send_message, tg_api
+from features.ai.chat import ask_synva_ai
 from features.ai.translator import translate_text_pro
 from features.ai.voice import synthesize_voice
 from features.media.downloader import search_youtube, test_tiktok_api
 from features.media.tools import generate_qr_bytes
+from security.crypto import make_stream_token, verify_stream_token
 from security.guard import require_admin
 from security.sanitizer import redact_secret
 
@@ -16,7 +22,7 @@ from security.sanitizer import redact_secret
 async def run_system_tests(chat_id: int, msg_id: int):
     status_res = await send_message(
         chat_id,
-        "<blockquote>🧪 <b>Running Live System Diagnostics...</b></blockquote>",
+        "<blockquote>🧪 <b>Running Full Feature Diagnostics...</b></blockquote>",
         parse_mode="HTML",
         reply_to_message_id=msg_id,
     )
@@ -30,7 +36,7 @@ async def run_system_tests(chat_id: int, msg_id: int):
             return ok, ms, note
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000)
-            return False, ms, redact_secret(str(exc))[:40]
+            return False, ms, redact_secret(str(exc))[:35]
 
     async def chk_tg():
         r = await tg_api("getMe")
@@ -43,6 +49,22 @@ async def run_system_tests(chat_id: int, msg_id: int):
     async def chk_db():
         ok, _, msg_note = await database.test_db_connection()
         return ok, msg_note
+
+    async def chk_ai():
+        r = await ask_synva_ai([{"role": "user", "content": "ping"}], "Reply with only OK.")
+        return bool(r), "Online" if r else "No Key/Busy"
+
+    async def chk_tr():
+        tr, _ = await translate_text_pro("hello", "bn")
+        return bool(tr), "Active" if tr else "Failed"
+
+    async def chk_tts():
+        audio, _, _ = await synthesize_voice("test", "en", 0)
+        return bool(audio), "Active" if audio else "Failed"
+
+    async def chk_yt():
+        res = await search_youtube("lofi chill", limit=1)
+        return bool(res), f"{len(res)} result" if res else "Blocked"
 
     async def chk_tiktok():
         ok, note = await test_tiktok_api()
@@ -60,37 +82,72 @@ async def run_system_tests(chat_id: int, msg_id: int):
                     pass
         return ok, note
 
-    async def chk_yt():
-        res = await search_youtube("lofi chill", limit=1)
-        return bool(res), f"{len(res)} result" if res else "Blocked"
+    async def chk_img_qr():
+        def _test_img():
+            qr = generate_qr_bytes("test")
+            buf = io.BytesIO()
+            Image.new("RGB", (32, 32), (255, 255, 255)).save(buf, format="JPEG")
+            return bool(qr and buf.getvalue())
 
-    async def chk_tr():
-        tr, _ = await translate_text_pro("hello world", "bn")
-        return bool(tr), "Active" if tr else "Failed"
+        ok = await asyncio.to_thread(_test_img)
+        return ok, "Pillow + QR OK" if ok else "Failed"
 
-    async def chk_tools():
-        qr = await asyncio.to_thread(generate_qr_bytes, "test")
-        audio, _, _ = await synthesize_voice("test", "en", 0)
-        return bool(qr and audio), "QR/PDF/Voice Active"
+    async def chk_pdf():
+        def _test_pdf():
+            from fpdf import FPDF
+            from pypdf import PdfWriter
+            import uharfbuzz
+
+            pdf = FPDF()
+            pdf.add_page()
+            writer = PdfWriter()
+            return bool(pdf and writer and uharfbuzz)
+
+        ok = await asyncio.to_thread(_test_pdf)
+        return ok, "Pro PDF + HarfBuzz" if ok else "Missing Libs"
+
+    async def chk_ffmpeg():
+        def _test_ff():
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            return bool(exe and os.path.exists(exe))
+
+        ok = await asyncio.to_thread(_test_ff)
+        return ok, "GIF + Audio OK" if ok else "Missing"
+
+    async def chk_vault():
+        tok = make_stream_token("sr-test", "synva_test", ttl=60)
+        ok = verify_stream_token(tok, "sr-test", "synva_test")
+        return ok, "HMAC Shield OK" if ok else "Failed"
 
     checks = await asyncio.gather(
         measure(chk_tg()),
         measure(chk_verify()),
         measure(chk_db()),
-        measure(chk_tiktok()),
-        measure(chk_yt()),
+        measure(chk_ai()),
         measure(chk_tr()),
-        measure(chk_tools()),
+        measure(chk_tts()),
+        measure(chk_yt()),
+        measure(chk_tiktok()),
+        measure(chk_img_qr()),
+        measure(chk_pdf()),
+        measure(chk_ffmpeg()),
+        measure(chk_vault()),
     )
 
     labels = [
         "Telegram API",
         "Channel Gate",
         "Database",
-        "TikTok Engine",
-        "YouTube Search",
+        "Synva AI",
         "Translator",
-        "Media & Voice",
+        "Synva Voice",
+        "YouTube Search",
+        "TikTok Engine",
+        "Image & QR",
+        "Pro PDF Engine",
+        "FFmpeg Studio",
+        "Vault Security",
     ]
 
     lines = []
@@ -103,7 +160,7 @@ async def run_system_tests(chat_id: int, msg_id: int):
         lines.append(f"{prefix} {icon} <b>{labels[idx]}:</b> <code>{ms}ms</code> ({html.escape(str(note))})")
 
     report = (
-        f"<blockquote>🧪 <b>System Diagnostics ({passed}/{len(checks)} Passed)</b></blockquote>\n"
+        f"<blockquote>🧪 <b>System Diagnostics ({passed}/{len(checks)} Active)</b></blockquote>\n"
         f"<blockquote>" + "\n".join(lines) + "</blockquote>"
     )
 
@@ -125,7 +182,7 @@ async def run_system_tests(chat_id: int, msg_id: int):
         )
 
 
-async def handle_test_command(chat_id: int, msg_id: int, user_id: int):
+async def handle_testapi_command(chat_id: int, msg_id: int, user_id: int):
     if not await require_admin(chat_id, user_id, msg_id):
         return
     await run_system_tests(chat_id, msg_id)
@@ -146,7 +203,7 @@ async def handle_admin_command(chat_id: int, msg_id: int, user_id: int):
             f"├─ 📨 Requests: <code>{config.bot_stats['requests']}</code>\n"
             f"├─ 🔍 YT Searches: <code>{config.bot_stats['yt_searches']}</code>\n"
             f"└─ 🎬 Downloads: <code>{config.bot_stats['tiktok_downloads']}</code></blockquote>\n"
-            f"<blockquote>📣 <b>Tools:</b> <code>/broadcast</code> • <code>/test</code></blockquote>"
+            f"<blockquote>📣 <b>Tools:</b> <code>/broadcast</code> • <code>/testapi</code></blockquote>"
         ),
         parse_mode="HTML",
         reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
@@ -207,19 +264,6 @@ async def handle_broadcast_command(chat_id: int, msg_id: int, user_id: int, msg:
         await edit_message_text(chat_id, s_id, report, parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]})
     else:
         await send_message(chat_id, report, parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]}, reply_to_message_id=msg_id)
-
-
-async def handle_ping_command(chat_id: int, msg_id: int):
-    t0 = time.perf_counter()
-    await tg_api("getMe")
-    latency = round((time.perf_counter() - t0) * 1000)
-    await send_message(
-        chat_id,
-        f"<blockquote>🏓 <b>Pong!</b></blockquote>\n<blockquote>⚡ API Latency: <code>{latency} ms</code></blockquote>",
-        parse_mode="HTML",
-        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
-        reply_to_message_id=msg_id,
-    )
 
 
 async def handle_stat_command(chat_id: int, msg_id: int):
