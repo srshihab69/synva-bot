@@ -60,21 +60,39 @@ def _run_ffmpeg_sync(raw_bytes: bytes, action: str) -> tuple:
             f.write(raw_bytes)
 
         if action == "mp3":
-            cmd = [ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn", "-acodec", "libmp3lame", "-b:a", "192k", out_path]
+            cmd = [
+                ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn",
+                "-af", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.96",
+                "-acodec", "libmp3lame", "-b:a", "256k", "-ar", "48000", "-ac", "2", out_path,
+            ]
         elif action == "reverb":
             cmd = [
                 ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn",
-                "-af", "asetrate=44100*0.86,aresample=44100,atempo=0.98,aecho=0.8:0.88:60:0.4",
-                "-acodec", "libmp3lame", "-b:a", "192k", out_path,
+                "-af", (
+                    "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    "asetrate=48000*0.87,aresample=48000,"
+                    "highpass=f=30,lowpass=f=15000,"
+                    "aecho=0.65:0.55:45|90|140:0.25|0.18|0.12,"
+                    "alimiter=limit=0.95:attack=5:release=50"
+                ),
+                "-acodec", "libmp3lame", "-b:a", "256k", "-ar", "48000", "-ac", "2", out_path,
             ]
         elif action == "nightcore":
             cmd = [
                 ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn",
-                "-af", "asetrate=44100*1.16,aresample=44100",
-                "-acodec", "libmp3lame", "-b:a", "192k", out_path,
+                "-af", (
+                    "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    "asetrate=48000*1.15,aresample=48000,"
+                    "alimiter=limit=0.95:attack=5:release=50"
+                ),
+                "-acodec", "libmp3lame", "-b:a", "256k", "-ar", "48000", "-ac", "2", out_path,
             ]
         elif action == "voice":
-            cmd = [ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn", "-c:a", "libopus", "-b:a", "64k", out_path]
+            cmd = [
+                ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-vn",
+                "-af", "aresample=48000,alimiter=limit=0.95",
+                "-c:a", "libopus", "-b:a", "64k", out_path,
+            ]
         elif action == "mute":
             cmd = [ffmpeg_exe, "-y", "-threads", "2", "-i", in_path, "-an", "-c:v", "copy", "-movflags", "+faststart", out_path]
         else:
@@ -127,23 +145,30 @@ def _run_ffmpeg_sync(raw_bytes: bytes, action: str) -> tuple:
 def _av_menu_markup(key: str, file_type: str) -> dict:
     if file_type in ("video", "gif"):
         rows = [
-            [{"text": "🎵 Extract MP3", "callback_data": f"av_act:mp3:{key}", "style": "success"}],
+            [{"text": "🎵 Extract MP3", "callback_data": f"av_do:mp3:{key}", "style": "success"}],
             [
-                {"text": "🌙 Slowed+Reverb", "callback_data": f"av_act:reverb:{key}", "style": "primary"},
-                {"text": "🔇 Mute Video", "callback_data": f"av_act:mute:{key}", "style": "primary"},
+                {"text": "🌙 Slowed", "callback_data": f"av_do:reverb:{key}", "style": "primary"},
+                {"text": "🔇 Mute", "callback_data": f"av_do:mute:{key}", "style": "primary"},
             ],
             [{"text": "❌ Cancel", "callback_data": "av_cancel", "style": "danger"}],
         ]
     else:
         rows = [
-            [{"text": "🌙 Slowed + Reverb", "callback_data": f"av_act:reverb:{key}", "style": "success"}],
+            [{"text": "🌙 Slowed + Reverb", "callback_data": f"av_do:reverb:{key}", "style": "success"}],
             [
-                {"text": "🎙️ Voice Note", "callback_data": f"av_act:voice:{key}", "style": "primary"},
-                {"text": "⚡ Nightcore", "callback_data": f"av_act:nightcore:{key}", "style": "primary"},
+                {"text": "🎙️ Voice", "callback_data": f"av_do:voice:{key}", "style": "primary"},
+                {"text": "⚡ Nightcore", "callback_data": f"av_do:nightcore:{key}", "style": "primary"},
             ],
             [{"text": "❌ Cancel", "callback_data": "av_cancel", "style": "danger"}],
         ]
     return {"inline_keyboard": rows}
+
+
+def _av_menu_text() -> str:
+    return (
+        f"<blockquote>🎵 <b>{config.BOT_NAME} • Audio Studio</b></blockquote>\n"
+        f"<blockquote>Select an audio effect, MP3 extractor, or mute option for your media file below:</blockquote>"
+    )
 
 
 async def start_audio_studio(chat_id: int, msg_id: int, user_id: int):
@@ -152,7 +177,7 @@ async def start_audio_studio(chat_id: int, msg_id: int, user_id: int):
         chat_id,
         (
             f"<blockquote>🎵 <b>{config.BOT_NAME} • Audio Studio</b></blockquote>\n"
-            f"<blockquote>Send any <b>Video, Audio, or Voice</b> (under 20MB) to extract MP3, add Slowed+Reverb, or Mute Video!</blockquote>"
+            f"<blockquote>Send any <b>Video, Audio, or Voice</b> (under 20MB) to extract MP3, add studio Slowed+Reverb, or Mute Video!</blockquote>"
         ),
         parse_mode="HTML",
         reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "av_cancel", "style": "danger"}]]},
@@ -164,7 +189,7 @@ async def start_audio_studio(chat_id: int, msg_id: int, user_id: int):
     }
 
 
-async def _process_av_action(chat_id: int, msg_id: int, file_id: str, action: str):
+async def _process_av_action(chat_id: int, msg_id: int, file_id: str, action: str, reuse_msg_id: int = None):
     labels = {
         "mp3": ("🎵 Extracting MP3...", "upload_voice", "sendAudio", "audio", "🎵 <b>MP3 Audio Extracted</b>"),
         "reverb": ("🌙 Creating Slowed + Reverb...", "upload_voice", "sendAudio", "audio", "🌙 <b>Slowed + Reverb Ready</b>"),
@@ -176,13 +201,16 @@ async def _process_av_action(chat_id: int, msg_id: int, file_id: str, action: st
         return
     step_title, chat_act, tg_method, tg_field, done_title = labels[action]
 
-    prog_res = await send_message(
-        chat_id,
-        f"<blockquote>{step_title}</blockquote>\n<blockquote><code>⠋</code> <code>{_make_bar(20)}</code> <b>20%</b></blockquote>",
-        parse_mode="HTML",
-        reply_to_message_id=msg_id,
-    )
-    prog_id = prog_res["result"]["message_id"] if (prog_res and prog_res.get("ok")) else None
+    init_text = f"<blockquote>{step_title}</blockquote>\n<blockquote><code>⠋</code> <code>{_make_bar(20)}</code> <b>20%</b></blockquote>"
+    if reuse_msg_id:
+        prog_id = reuse_msg_id
+        try:
+            await edit_message_text(chat_id, prog_id, init_text, parse_mode="HTML")
+        except Exception:
+            prog_id = None
+    else:
+        prog_res = await send_message(chat_id, init_text, parse_mode="HTML", reply_to_message_id=msg_id)
+        prog_id = prog_res["result"]["message_id"] if (prog_res and prog_res.get("ok")) else None
 
     stop_anim = asyncio.Event()
     stage = {"pct": 25}
@@ -256,7 +284,7 @@ async def _process_av_action(chat_id: int, msg_id: int, file_id: str, action: st
         out_name,
         out_mime,
         caption=f"<blockquote>{done_title}</blockquote>\n<blockquote>📦 Size: <code>{html.escape(format_size(len(out_bytes)))}</code></blockquote>",
-        reply_to_message_id=msg_id,
+        reply_to_message_id=None if reuse_msg_id else msg_id,
         reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
     )
 
@@ -284,21 +312,22 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         ftype = item.get("fileType") or "audio"
         await send_message(
             chat_id,
-            f"<blockquote>🎵 <b>{config.BOT_NAME} • Audio Studio</b></blockquote>\n<blockquote>Select an effect or converter below:</blockquote>",
+            _av_menu_text(),
             parse_mode="HTML",
             reply_markup=_av_menu_markup(key, ftype),
             reply_to_message_id=msg_id,
         )
         return True
 
-    if data.startswith("av_act:"):
-        _, action, key = data.split(":", 2)
+    if data.startswith("av_do:") or data.startswith("av_act:"):
+        prefix, action, key = data.split(":", 2)
         item = await _resolve_media_item(key)
         if not item or not item.get("fileId"):
             await answer_callback_query(cq["id"], "⚠️ Media expired. Send it again.", show_alert=True)
             return True
         await answer_callback_query(cq["id"], "⏳ Processing...", show_alert=False)
-        await _process_av_action(chat_id, msg_id, item["fileId"], action)
+        reuse_id = msg_id if prefix == "av_do" else None
+        await _process_av_action(chat_id, msg_id, item["fileId"], action, reuse_msg_id=reuse_id)
         return True
 
     return False
@@ -359,7 +388,7 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
     key = _cache_media_ref(fid, ftype)
     await send_message(
         chat_id,
-        f"<blockquote>🎵 <b>{config.BOT_NAME} • Audio Studio</b></blockquote>\n<blockquote>Select an effect or converter below:</blockquote>",
+        _av_menu_text(),
         parse_mode="HTML",
         reply_markup=_av_menu_markup(key, ftype),
         reply_to_message_id=msg_id,
