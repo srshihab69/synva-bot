@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import struct
+import subprocess
 import time
 import uuid
 from urllib.parse import quote, urlparse
@@ -49,13 +50,6 @@ SOCIAL_MEDIA_DOMAINS = (
     "pin.it",
     "reddit.com",
     "v.redd.it",
-)
-
-INVIDIOUS_HOSTS = (
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yt.chocolatemoo53.com",
-    "https://invidious.tiekoetter.com",
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -180,6 +174,38 @@ def _probe_mp4_duration(data: bytes) -> str:
     return "N/A"
 
 
+def _convert_bytes_to_mp3(video_bytes: bytes) -> tuple:
+    ff = _get_ffmpeg_path()
+    if not ff:
+        return video_bytes, "mp4"
+    uid = uuid.uuid4().hex[:10]
+    in_path = f"/tmp/sv_in_{uid}.mp4"
+    out_path = f"/tmp/sv_out_{uid}.mp3"
+    try:
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+        subprocess.run(
+            [ff, "-y", "-i", in_path, "-vn", "-ab", "192k", "-f", "mp3", out_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=45,
+            check=True,
+        )
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as f:
+                return f.read(), "mp3"
+    except Exception:
+        pass
+    finally:
+        for p in (in_path, out_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+    return video_bytes, "mp4"
+
+
 def is_supported_social_url(text: str) -> bool:
     low = text.lower()
     if "tiktok.com" in low or "vm.tiktok.com" in low or "vt.tiktok.com" in low:
@@ -204,7 +230,10 @@ def _format_views(count) -> str:
 def _write_cookie_cached(name: str, raw_cookies: str) -> str:
     if not raw_cookies or not raw_cookies.strip():
         return ""
-    digest = hashlib.sha256(raw_cookies.encode("utf-8")).hexdigest()[:12]
+    cleaned = raw_cookies.replace("\r\n", "\n")
+    if "\\n" in cleaned and cleaned.count("\n") <= 1:
+        cleaned = cleaned.replace("\\n", "\n").replace("\\t", "\t")
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
     cookie_path = f"/tmp/synva_{name}_cookies_{digest}.txt"
     if os.path.exists(cookie_path):
         return cookie_path
@@ -215,7 +244,7 @@ def _write_cookie_cached(name: str, raw_cookies: str) -> str:
             except Exception:
                 pass
         with open(cookie_path, "w", encoding="utf-8") as f:
-            f.write(raw_cookies)
+            f.write(cleaned)
         return cookie_path
     except Exception:
         return ""
@@ -230,6 +259,19 @@ def _get_cookie_file(platform: str = "youtube") -> str:
         return _write_cookie_cached("fb", raw)
     raw = getattr(config, "YT_COOKIES", "") or os.getenv("YT_COOKIES", "")
     return _write_cookie_cached("yt", raw)
+
+
+def _get_apify_token() -> str:
+    for key in ("synva_api", "SYNVA_API", "synva_downloader_api", "APIFY_TOKEN"):
+        val = getattr(config, key, "") or os.getenv(key, "")
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _get_apify_actor_id() -> str:
+    raw = getattr(config, "APIFY_ACTOR_ID", "") or os.getenv("APIFY_ACTOR_ID", "")
+    return (raw.strip() or "streamers~youtube-video-downloader").replace("/", "~")
 
 
 def _get_cobalt_instances() -> list:
@@ -260,11 +302,6 @@ def _detect_platform(url: str) -> str:
     return "generic"
 
 
-def _extract_youtube_id(url: str) -> str:
-    m = re.search(r"(?:v=|\/|youtu\.be\/|embed\/|shorts\/)([0-9A-Za-z_-]{11})", url)
-    return m.group(1) if m else ""
-
-
 def _extract_instagram_shortcode(url: str) -> str:
     m = re.search(r"(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
     return m.group(1) if m else ""
@@ -277,10 +314,9 @@ def _build_ydl_opts(
     url: str = "",
     ydl_logger: _YdlLogger = None,
     use_cookies: bool = True,
-    yt_clients: list = None,
     size_guard: bool = False,
 ) -> dict:
-    platform = _detect_platform(url) if url else "youtube"
+    platform = _detect_platform(url) if url else "generic"
     opts = {
         "quiet": True,
         "no_warnings": ydl_logger is None,
@@ -289,7 +325,6 @@ def _build_ydl_opts(
         "format": fmt,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        "source_address": "0.0.0.0",
         "socket_timeout": 8,
         "retries": 1,
         "fragment_retries": 2,
@@ -306,12 +341,6 @@ def _build_ydl_opts(
     if js_rt:
         opts["js_runtimes"] = js_rt
         opts["remote_components"] = ["ejs:github"]
-    if yt_clients:
-        opts["extractor_args"] = {"youtube": {"player_client": yt_clients}}
-
-    proxy_url = getattr(config, "YT_PROXY", "") or os.getenv("YT_PROXY", "")
-    if proxy_url:
-        opts["proxy"] = proxy_url
 
     if outtmpl is not None:
         opts["outtmpl"] = outtmpl
@@ -365,8 +394,9 @@ def _extract_ytdlp_info(url: str, audio_only: bool = False) -> tuple:
                 return info, ""
     except Exception as exc:
         err = _clean_err(exc)
-        if ydl_log.warnings:
-            err = f"{err} | Warn: {ydl_log.warnings[-1]}"
+        warns = [w for w in (ydl_log.warnings + ydl_log.errors) if w]
+        if warns:
+            err = f"{err} | Warn: {warns[-1]}"
         return None, err
     return None, "Empty metadata from yt-dlp"
 
@@ -397,75 +427,57 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
             "best[vcodec!=none][acodec!=none]"
         )
 
-    platform = _detect_platform(url)
-    strategies = [(True, None)]
-    if platform == "youtube":
-        strategies.append((False, ["tv", "web_safari", "mweb"]))
-
     info = None
-    last_err = ""
+    ydl_log = _YdlLogger()
     try:
-        for use_ck, clients in strategies:
-            for leftover in glob.glob(f"/tmp/sv_{uid}.*"):
-                try:
-                    os.remove(leftover)
-                except Exception:
-                    pass
-            ydl_log = _YdlLogger()
-            try:
-                opts = _build_ydl_opts(
-                    fmt,
-                    outtmpl=outtmpl,
-                    url=url,
-                    ydl_logger=ydl_log,
-                    use_cookies=use_ck,
-                    yt_clients=clients,
-                    size_guard=True,
-                )
-                if audio_only and has_ff:
-                    opts["postprocessors"] = [
-                        {
-                            "key": "FFmpegExtractAudio",
-                            "preferredcodec": "mp3",
-                            "preferredquality": "192",
-                        }
-                    ]
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+        opts = _build_ydl_opts(
+            fmt,
+            outtmpl=outtmpl,
+            url=url,
+            ydl_logger=ydl_log,
+            use_cookies=True,
+            size_guard=True,
+        )
+        if audio_only and has_ff:
+            opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
 
-                files = [f for f in glob.glob(f"/tmp/sv_{uid}.*") if not f.endswith((".part", ".ytdl"))]
-                if not files:
-                    last_err = "yt-dlp finished without output file"
-                    continue
+        files = [f for f in glob.glob(f"/tmp/sv_{uid}.*") if not f.endswith((".part", ".ytdl"))]
+        if not files:
+            return None, info, "", "yt-dlp finished without output file"
 
-                filepath = max(files, key=os.path.getsize)
-                fsize = os.path.getsize(filepath)
-                if fsize > config.MAX_UPLOAD_BYTES:
-                    os.remove(filepath)
-                    mb = fsize / (1024 * 1024)
-                    return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
+        filepath = max(files, key=os.path.getsize)
+        fsize = os.path.getsize(filepath)
+        if fsize > config.MAX_UPLOAD_BYTES:
+            os.remove(filepath)
+            mb = fsize / (1024 * 1024)
+            return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
 
-                ext = filepath.rsplit(".", 1)[-1].lower() if "." in filepath else ("mp3" if audio_only else "mp4")
-                with open(filepath, "rb") as f:
-                    data = f.read()
-                return data, info, ext, ""
-            except Exception as exc:
-                raw_exc = str(exc)
-                if "FILE_TOO_LARGE:" in raw_exc:
-                    m = re.search(r"FILE_TOO_LARGE:(\d+)", raw_exc)
-                    tot_b = int(m.group(1)) if m else config.MAX_UPLOAD_BYTES + 1
-                    mb = tot_b / (1024 * 1024)
-                    return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
-                err_msg = _clean_err(exc)
-                if ydl_log.warnings:
-                    err_msg = f"{err_msg} | Warn: {ydl_log.warnings[-1]}"
-                last_err = err_msg
-
-        if not has_ff and "requested format is not available" in last_err.lower():
-            last_err += " (ffmpeg missing)"
-        if platform == "youtube" and not _detect_js_runtime():
-            last_err += " (deno/node JS runtime missing)"
-        return None, info, "", last_err
+        ext = filepath.rsplit(".", 1)[-1].lower() if "." in filepath else ("mp3" if audio_only else "mp4")
+        with open(filepath, "rb") as f:
+            data = f.read()
+        return data, info, ext, ""
+    except Exception as exc:
+        raw_exc = str(exc)
+        if "FILE_TOO_LARGE:" in raw_exc:
+            m = re.search(r"FILE_TOO_LARGE:(\d+)", raw_exc)
+            tot_b = int(m.group(1)) if m else config.MAX_UPLOAD_BYTES + 1
+            mb = tot_b / (1024 * 1024)
+            return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
+        err_msg = _clean_err(exc)
+        warns = [w for w in (ydl_log.warnings + ydl_log.errors) if w]
+        if warns:
+            err_msg = f"{err_msg} | Warn: {warns[-1]}"
+        if not has_ff and "requested format is not available" in err_msg.lower():
+            err_msg += " (ffmpeg missing)"
+        return None, info, "", err_msg
     finally:
         for leftover in glob.glob(f"/tmp/sv_{uid}.*"):
             try:
@@ -646,6 +658,99 @@ async def _resolve_redirects(session: aiohttp.ClientSession, url: str) -> str:
     except Exception:
         pass
     return url
+
+
+async def _fetch_youtube_apify_api(
+    session: aiohttp.ClientSession,
+    url: str,
+    audio_only: bool = False,
+    progress_cb=None,
+) -> tuple:
+    token = _get_apify_token()
+    if not token:
+        return None, "synva_api env variable is not configured"
+
+    actor_id = _get_apify_actor_id()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "videos": [{"url": url}],
+        "storeInKVStore": True,
+        "preferredQuality": "360p" if audio_only else "720p",
+        "preferredFormat": "mp4",
+    }
+
+    try:
+        async with session.post(
+            f"https://api.apify.com/v2/acts/{actor_id}/runs",
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            res_json = await resp.json(content_type=None)
+            if resp.status not in (200, 201):
+                err_msg = ((res_json or {}).get("error") or {}).get("message") or f"HTTP {resp.status}"
+                return None, f"Apify start failed: {_clean_err(err_msg, 120)}"
+            run_data = (res_json or {}).get("data") or {}
+            run_id = run_data.get("id")
+            dataset_id = run_data.get("defaultDatasetId")
+            if not run_id or not dataset_id:
+                return None, "Apify returned empty run ID"
+
+        start_wait = time.time()
+        deadline = start_wait + 180
+        status = run_data.get("status") or "RUNNING"
+        while status not in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT") and time.time() < deadline:
+            await asyncio.sleep(3)
+            elapsed_s = int(time.time() - start_wait)
+            if progress_cb is not None:
+                pct = min(62.0, 18.0 + (elapsed_s / 90.0) * 44.0)
+                await progress_cb(f"Processing via Apify Cloud ({elapsed_s}s)...", pct)
+            async with session.get(
+                f"https://api.apify.com/v2/actor-runs/{run_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as st_resp:
+                if st_resp.status == 200:
+                    st_json = await st_resp.json(content_type=None)
+                    run_info = (st_json or {}).get("data") or {}
+                    status = run_info.get("status") or status
+                    dataset_id = run_info.get("defaultDatasetId") or dataset_id
+
+        if status != "SUCCEEDED":
+            return None, f"Apify run ended with status: {status}"
+
+        async with session.get(
+            f"https://api.apify.com/v2/datasets/{dataset_id}/items?clean=true&limit=1",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as ds_resp:
+            if ds_resp.status != 200:
+                return None, f"Apify dataset HTTP {ds_resp.status}"
+            items = await ds_resp.json(content_type=None)
+
+        if not isinstance(items, list) or not items:
+            return None, "Apify returned empty dataset"
+
+        item = items[0] or {}
+        dl_url = item.get("downloadedFileUrl") or item.get("url") or item.get("downloadUrl") or ""
+        if not dl_url:
+            err_detail = item.get("error") or item.get("note") or "No downloadedFileUrl in Apify output"
+            return None, f"Apify: {_clean_err(err_detail, 120)}"
+
+        raw_dur = item.get("duration") or item.get("lengthSeconds")
+        dur_val = format_duration(raw_dur) if raw_dur else ""
+        return {
+            "title": item.get("title") or item.get("videoTitle") or "",
+            "author": item.get("channelName") or item.get("uploader") or item.get("author") or item.get("channel") or "",
+            "duration": dur_val,
+            "quality": "MP3 Audio" if audio_only else "720p",
+            "items": [{"type": "video", "url": dl_url}],
+        }, ""
+    except Exception as exc:
+        return None, f"Apify error: {_clean_err(exc, 120)}"
 
 
 async def _fetch_cobalt_api(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> tuple:
@@ -1008,72 +1113,6 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
     return None, " | ".join(errs)
 
 
-async def _fetch_youtube_invidious_api(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> tuple:
-    vid_id = _extract_youtube_id(url)
-    if not vid_id:
-        return None, "Invalid YouTube video ID"
-
-    headers = {"User-Agent": DEFAULT_UA}
-
-    async def query_host(host: str):
-        netloc = urlparse(host).netloc
-        try:
-            api_url = f"{host}/api/v1/videos/{vid_id}"
-            async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=4)) as resp:
-                if resp.status != 200:
-                    return None, f"{netloc}: HTTP {resp.status}"
-                data = await resp.json(content_type=None)
-                title = data.get("title") or "YouTube Video"
-                author = data.get("author") or "YouTube Creator"
-                dur = format_duration(data.get("lengthSeconds"))
-
-                if audio_only:
-                    af = data.get("adaptiveFormats") or []
-                    audio_streams = [
-                        s for s in af
-                        if str(s.get("type", "")).startswith("audio/") and s.get("url")
-                    ]
-                    if audio_streams:
-                        best_a = sorted(audio_streams, key=lambda x: int(x.get("bitrate") or 0), reverse=True)[0]
-                        return {
-                            "title": title,
-                            "author": author,
-                            "duration": dur,
-                            "items": [{"type": "audio", "url": best_a["url"]}],
-                        }, ""
-
-                formats = data.get("formatStreams") or []
-                if formats:
-                    mp4_streams = [
-                        s for s in formats
-                        if s.get("url") and "mp4" in str(s.get("type", "")).lower()
-                    ]
-                    target_list = mp4_streams if mp4_streams else formats
-                    best_v = sorted(
-                        target_list,
-                        key=lambda x: int(str(x.get("resolution", "0")).rstrip("p") or 0),
-                        reverse=True,
-                    )[0]
-                    return {
-                        "title": title,
-                        "author": author,
-                        "duration": dur,
-                        "items": [{"type": "video", "url": best_v["url"]}],
-                    }, ""
-                return None, f"{netloc}: no streams"
-        except Exception as exc:
-            return None, f"{netloc}: {_clean_err(exc, 45)}"
-
-    results = await asyncio.gather(*(query_host(h) for h in INVIDIOUS_HOSTS))
-    errs = []
-    for bundle, err in results:
-        if bundle:
-            return bundle, ""
-        if err:
-            errs.append(err)
-    return None, " | ".join(errs)
-
-
 async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> tuple:
     errs = []
     try:
@@ -1152,11 +1191,7 @@ def _format_diagnostic_error(
         "generic": "Media",
     }
     p_name = label_map.get(platform, "Media")
-    ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
     ff_stat = "OK" if _has_ffmpeg() else "Missing"
-    js_rt = _detect_js_runtime()
-    js_stat = next(iter(js_rt.keys())) if js_rt else "Missing"
-    ck_stat = "Loaded" if _get_cookie_file(platform) else "None"
 
     meta_block = ""
     if title or author or (duration and duration != "N/A"):
@@ -1176,21 +1211,20 @@ def _format_diagnostic_error(
     if not lines:
         lines.append("└─ <code>No downloadable stream returned by any engine.</code>")
 
-    env_line = (
-        f"<code>yt-dlp {html.escape(ytdlp_ver)} • FFmpeg: {ff_stat} • "
-        f"JS: {js_stat} • Cookies: {ck_stat}</code>"
-    )
+    if platform == "youtube":
+        apify_stat = "Loaded" if _get_apify_token() else "Missing"
+        env_line = f"<code>Engine: Apify • synva_api: {apify_stat} • FFmpeg: {ff_stat}</code>"
+    else:
+        ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+        ck_stat = "Loaded" if _get_cookie_file(platform) else "None"
+        env_line = f"<code>yt-dlp {html.escape(ytdlp_ver)} • FFmpeg: {ff_stat} • Cookies: {ck_stat}</code>"
 
     hint = ""
     joined = " ".join(errors).lower()
-    if ytdlp_ver < "2026":
-        hint = "\n<blockquote>💡 <b>Reason:</b> Server <code>yt-dlp</code> is outdated. Run <code>pip install -U -r requirements.txt</code> &amp; restart.</blockquote>"
-    elif "sign in to confirm" in joined or "bot" in joined or "cookies" in joined or "login" in joined or ("player response" in joined and ck_stat == "None"):
-        hint = f"\n<blockquote>💡 <b>Reason:</b> {p_name} blocked datacenter IP. Add fresh <code>YT_COOKIES</code> in server env (or <code>YT_PROXY</code> / <code>COBALT_API_URLS</code>).</blockquote>"
+    if "synva_api" in joined and "not configured" in joined:
+        hint = "\n<blockquote>💡 <b>Reason:</b> Set <code>synva_api</code> in server environment variables with your Apify token.</blockquote>"
     elif "ffmpeg" in joined:
         hint = "\n<blockquote>💡 <b>Reason:</b> Server is missing <code>ffmpeg</code> to merge video &amp; audio.</blockquote>"
-    elif "js runtime" in joined or "deno" in joined or js_stat == "Missing":
-        hint = "\n<blockquote>💡 <b>Reason:</b> Server is missing <code>deno</code>/<code>node</code> for YouTube JS solver.</blockquote>"
     elif "exceeds" in joined or "limit" in joined:
         hint = f"\n<blockquote>💡 <b>Reason:</b> Video exceeds Telegram bot {config.MAX_UPLOAD_MB} MB upload limit.</blockquote>"
     elif "private" in joined or "unavailable" in joined or "404" in joined:
@@ -1301,7 +1335,20 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
         multi_bundle = None
 
-        if platform == "tiktok":
+        if platform == "youtube":
+            async def _yt_prog(step: str, pct: float):
+                await update_status(video_title[:45], step, pct)
+
+            multi_bundle, err = await _fetch_youtube_apify_api(
+                session,
+                target_url,
+                audio_only=audio_only,
+                progress_cb=_yt_prog,
+            )
+            if err:
+                error_trace.append(err)
+
+        elif platform == "tiktok":
             multi_bundle, err = await _fetch_tiktok_api(session, target_url, audio_only=audio_only)
             if err:
                 error_trace.append(f"Primary API: {err}")
@@ -1430,9 +1477,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         video_download_url = ""
         fallback_direct_url = ""
         if multi_bundle:
-            video_title = multi_bundle.get("title") or video_title
-            author_name = multi_bundle.get("author") or author_name
-            duration_text = multi_bundle.get("duration") or duration_text
+            if multi_bundle.get("title"):
+                video_title = multi_bundle["title"]
+            if multi_bundle.get("author"):
+                author_name = multi_bundle["author"]
+            if multi_bundle.get("duration"):
+                duration_text = multi_bundle["duration"]
         quality_label = "MP3 Audio" if audio_only else ((multi_bundle.get("quality") or "HD Video") if multi_bundle else "HD Video")
         music_url = multi_bundle.get("music", "") if multi_bundle else ""
         extra_qualities = []
@@ -1485,8 +1535,9 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         known_mb = None
 
         if video_download_url and await asyncio.to_thread(is_safe_public_url, video_download_url):
-            await update_status(video_title[:45], "Downloading stream...", 45, force=True)
+            await update_status(video_title[:45], "Downloading stream...", 65, force=True)
             await send_chat_action(chat_id, chat_action_name)
+            dl_limit = 150 * 1024 * 1024 if (platform == "youtube" and audio_only) else config.MAX_UPLOAD_BYTES
             try:
                 dl_start = time.time()
                 chunks = []
@@ -1494,7 +1545,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 async with session.get(
                     video_download_url,
                     headers=stream_headers,
-                    timeout=aiohttp.ClientTimeout(total=50),
+                    timeout=aiohttp.ClientTimeout(total=65),
                 ) as video_resp:
                     if video_resp.status in (200, 206):
                         ctype = (video_resp.headers.get("Content-Type") or "").lower()
@@ -1502,20 +1553,20 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                             error_trace.append(f"Direct stream rejected (Content-Type: {ctype})")
                         else:
                             content_length = int(video_resp.headers.get("Content-Length") or 0)
-                            if content_length > config.MAX_UPLOAD_BYTES:
+                            if content_length > dl_limit:
                                 oversized = True
                                 known_mb = content_length / (1024 * 1024)
                             else:
                                 async for chunk in video_resp.content.iter_chunked(65536):
                                     received_bytes += len(chunk)
-                                    if received_bytes > config.MAX_UPLOAD_BYTES:
+                                    if received_bytes > dl_limit:
                                         oversized = True
                                         known_mb = (content_length or received_bytes) / (1024 * 1024)
                                         chunks.clear()
                                         break
                                     chunks.append(chunk)
                                     if content_length > 0:
-                                        dl_percent = 45.0 + (received_bytes / content_length) * 45.0
+                                        dl_percent = 65.0 + (received_bytes / content_length) * 25.0
                                         cur_mb = received_bytes / (1024 * 1024)
                                         tot_mb = content_length / (1024 * 1024)
                                         dl_elapsed = max(time.time() - dl_start, 0.1)
@@ -1534,8 +1585,20 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 error_trace.append(f"Direct stream error: {_clean_err(exc, 100)}")
                 media_bytes = None
 
-        if media_bytes is None and not oversized:
-            await update_status(video_title[:45], "Downloading & merging via yt-dlp engine...", 58, force=True)
+        if media_bytes and platform == "youtube" and audio_only:
+            await update_status(video_title[:45], "Converting to MP3 audio...", 90, force=True)
+            if duration_text == "N/A":
+                probed_dur = await asyncio.to_thread(_probe_mp4_duration, media_bytes)
+                if probed_dur != "N/A":
+                    duration_text = probed_dur
+            media_bytes, media_ext = await asyncio.to_thread(_convert_bytes_to_mp3, media_bytes)
+            if len(media_bytes) > config.MAX_UPLOAD_BYTES:
+                known_mb = len(media_bytes) / (1024 * 1024)
+                oversized = True
+                media_bytes = None
+
+        if media_bytes is None and not oversized and platform != "youtube":
+            await update_status(video_title[:45], "Downloading & merging via yt-dlp engine...", 62, force=True)
             await send_chat_action(chat_id, chat_action_name)
             media_bytes, dl_info, dl_ext, dl_err = await asyncio.to_thread(_download_ytdlp_file, target_url, audio_only)
             if dl_ext:
@@ -1560,44 +1623,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     if m_sz:
                         known_mb = float(m_sz.group(1))
                 error_trace.append(f"yt-dlp: {dl_err}")
-
-        if media_bytes is None and not oversized and platform == "youtube":
-            await update_status(video_title[:45], "Trying YouTube backup APIs...", 78, force=True)
-            yt_bk, c_err = await _fetch_cobalt_api(session, target_url, audio_only=audio_only)
-            if not yt_bk and _get_cobalt_instances():
-                error_trace.append(f"Cobalt: {c_err}")
-            if not yt_bk:
-                yt_bk, inv_err = await _fetch_youtube_invidious_api(session, target_url, audio_only=audio_only)
-                if inv_err:
-                    error_trace.append(f"Invidious: {inv_err}")
-
-            if yt_bk and yt_bk.get("items"):
-                bk_url = yt_bk["items"][0]["url"]
-                video_title = yt_bk.get("title") or video_title
-                author_name = yt_bk.get("author") or author_name
-                if duration_text == "N/A" and yt_bk.get("duration"):
-                    duration_text = yt_bk["duration"]
-                if not fallback_direct_url:
-                    fallback_direct_url = bk_url
-                if await asyncio.to_thread(is_safe_public_url, bk_url):
-                    try:
-                        async with session.get(bk_url, headers={"User-Agent": DEFAULT_UA}, timeout=aiohttp.ClientTimeout(total=40)) as br:
-                            if br.status in (200, 206):
-                                clen = int(br.headers.get("Content-Length") or 0)
-                                if clen > config.MAX_UPLOAD_BYTES:
-                                    oversized = True
-                                    known_mb = clen / (1024 * 1024)
-                                else:
-                                    raw_b = await br.read()
-                                    if len(raw_b) > config.MAX_UPLOAD_BYTES:
-                                        oversized = True
-                                        known_mb = len(raw_b) / (1024 * 1024)
-                                    else:
-                                        media_bytes = raw_b
-                            else:
-                                error_trace.append(f"YT backup stream HTTP {br.status}")
-                    except Exception as exc:
-                        error_trace.append(f"YT backup stream: {_clean_err(exc, 80)}")
 
         if media_bytes and duration_text == "N/A" and not audio_only:
             probed_dur = await asyncio.to_thread(_probe_mp4_duration, media_bytes)
