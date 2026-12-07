@@ -48,12 +48,11 @@ SOCIAL_MEDIA_DOMAINS = (
     "v.redd.it",
 )
 
-COBALT_SERVERS = (
-    "https://api.cobalt.tools",
-    "https://co.wuk.sh/api/json",
-    "https://cobalt.kwiatekm.pl/api/json",
-    "https://api.wuk.sh",
-    "https://cobalt-api.kellr.club/api/json",
+INVIDIOUS_HOSTS = (
+    "https://invidious.nerdvpn.de",
+    "https://yt.chocolatemoo53.com",
+    "https://invidious.tiekoetter.com",
+    "https://inv.nadeko.net",
 )
 
 
@@ -90,6 +89,16 @@ def _get_cookie_file() -> str:
         return ""
 
 
+def _extract_youtube_id(url: str) -> str:
+    m = re.search(r"(?:v=|\/|youtu\.be\/|embed\/|shorts\/)([0-9A-Za-z_-]{11})", url)
+    return m.group(1) if m else ""
+
+
+def _extract_instagram_shortcode(url: str) -> str:
+    m = re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else ""
+
+
 def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None) -> dict:
     opts = {
         "quiet": True,
@@ -97,9 +106,12 @@ def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None) -> dict:
         "noplaylist": True,
         "skip_download": outtmpl is None,
         "format": fmt,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["tv", "android_vr", "mweb", "web"],
+                "player_client": ["web_safari", "ios", "mweb", "tv_embedded"],
+                "skip": ["hls", "dash"],
             }
         },
     }
@@ -314,44 +326,138 @@ def _pick_direct_http_format(info: dict, audio_only: bool = False) -> tuple:
     return "", "", {}
 
 
-async def _fetch_cobalt_multi(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> dict:
-    payload = {
-        "url": url,
-        "videoQuality": "1080",
-        "audioFormat": "mp3",
-        "downloadMode": "audio" if audio_only else "auto",
-    }
+async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str) -> dict:
+    shortcode = _extract_instagram_shortcode(url)
+    if not shortcode:
+        return None
+
     headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "X-IG-App-ID": "936619743392459",
+        "X-FB-LSD": "AVqbxe3J_YA",
+        "X-ASBD-ID": "129477",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "*/*",
     }
-    for server in COBALT_SERVERS:
-        try:
-            post_url = server if server.endswith("/json") else f"{server.rstrip('/')}/"
-            async with session.post(post_url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status in (200, 201):
-                    data = await resp.json(content_type=None)
-                    st = data.get("status")
-                    if st in ("tunnel", "redirect", "stream", "success") and data.get("url"):
+    gql_data = {
+        "lsd": "AVqbxe3J_YA",
+        "variables": json.dumps({"shortcode": shortcode}),
+        "doc_id": "10015901848480474",
+    }
+
+    try:
+        async with session.post(
+            "https://www.instagram.com/api/graphql",
+            data=gql_data,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as resp:
+            if resp.status == 200:
+                res_json = await resp.json(content_type=None)
+                media = (res_json.get("data") or {}).get("xdt_shortcode_media")
+                if media:
+                    items = []
+                    edges = (media.get("edge_sidecar_to_children") or {}).get("edges") or []
+                    if edges:
+                        for edge in edges:
+                            node = edge.get("node") or {}
+                            if node.get("is_video") and node.get("video_url"):
+                                items.append({"type": "video", "url": node["video_url"]})
+                            elif node.get("display_url"):
+                                items.append({"type": "photo", "url": node["display_url"]})
+                    elif media.get("is_video") and media.get("video_url"):
+                        items.append({"type": "video", "url": media["video_url"]})
+                    elif media.get("display_url"):
+                        items.append({"type": "photo", "url": media["display_url"]})
+
+                    if items:
+                        author = (media.get("owner") or {}).get("username") or "Instagram Creator"
+                        caption_node = (media.get("edge_media_to_caption") or {}).get("edges") or []
+                        caption_text = caption_node[0].get("node", {}).get("text", "") if caption_node else "Instagram Post"
                         return {
-                            "title": data.get("filename") or "Social Media Media",
-                            "author": "Creator",
-                            "items": [{"type": "audio" if audio_only else "video", "url": data["url"]}],
+                            "title": caption_text.strip()[:100] or "Instagram Media",
+                            "author": author,
+                            "items": items,
                         }
-                    if st == "picker" and data.get("picker"):
-                        items = []
-                        for p in data["picker"]:
-                            p_url = p.get("url") or ""
-                            p_type = p.get("type") or "video"
-                            if p_url:
-                                items.append({"type": "audio" if audio_only else p_type, "url": p_url})
-                        if items:
+    except Exception:
+        pass
+
+    fixers = (
+        f"https://www.instagramez.com/reel/{shortcode}",
+        f"https://ddinstagram.com/reel/{shortcode}",
+        f"https://ddinstagram.com/p/{shortcode}",
+    )
+    bot_hdrs = {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"}
+
+    for f_url in fixers:
+        try:
+            async with session.get(f_url, headers=bot_hdrs, timeout=aiohttp.ClientTimeout(total=7)) as resp:
+                if resp.status == 200:
+                    text_html = await resp.text()
+                    v_match = re.search(r'<meta\s+property="og:video(?::secure_url)?"\s+content="([^"]+)"', text_html)
+                    if not v_match:
+                        v_match = re.search(r'<meta\s+name="twitter:player:stream"\s+content="([^"]+)"', text_html)
+                    if v_match:
+                        return {
+                            "title": "Instagram Video",
+                            "author": "Instagram Creator",
+                            "items": [{"type": "video", "url": html.unescape(v_match.group(1))}],
+                        }
+                    img_match = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', text_html)
+                    if img_match:
+                        return {
+                            "title": "Instagram Photo",
+                            "author": "Instagram Creator",
+                            "items": [{"type": "photo", "url": html.unescape(img_match.group(1))}],
+                        }
+        except Exception:
+            continue
+
+    return None
+
+
+async def _fetch_youtube_invidious_api(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> dict:
+    vid_id = _extract_youtube_id(url)
+    if not vid_id:
+        return None
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    for host in INVIDIOUS_HOSTS:
+        try:
+            api_url = f"{host}/api/v1/videos/{vid_id}"
+            async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=7)) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    title = data.get("title") or "YouTube Video"
+                    author = data.get("author") or "YouTube Creator"
+
+                    if audio_only:
+                        af = data.get("adaptiveFormats") or []
+                        audio_streams = [
+                            s for s in af
+                            if str(s.get("type", "")).startswith("audio/") and s.get("url")
+                        ]
+                        if audio_streams:
+                            best_a = sorted(audio_streams, key=lambda x: int(x.get("bitrate") or 0), reverse=True)[0]
                             return {
-                                "title": data.get("filename") or "Social Media Album",
-                                "author": "Creator",
-                                "items": items,
+                                "title": title,
+                                "author": author,
+                                "items": [{"type": "audio", "url": best_a["url"]}],
                             }
+
+                    formats = data.get("formatStreams") or []
+                    if formats:
+                        mp4_streams = [
+                            s for s in formats
+                            if s.get("url") and "mp4" in str(s.get("type", "")).lower()
+                        ]
+                        target_list = mp4_streams if mp4_streams else formats
+                        best_v = sorted(target_list, key=lambda x: int(str(x.get("resolution", "0")).rstrip("p") or 0), reverse=True)[0]
+                        return {
+                            "title": title,
+                            "author": author,
+                            "items": [{"type": "video", "url": best_v["url"]}],
+                        }
         except Exception:
             continue
     return None
@@ -360,64 +466,51 @@ async def _fetch_cobalt_multi(session: aiohttp.ClientSession, url: str, audio_on
 async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> dict:
     try:
         parsed = urlparse(url)
-        api_url = f"https://api.vxtwitter.com{parsed.path}"
-        async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-            if resp.status == 200:
-                data = await resp.json(content_type=None)
-                media_extended = data.get("media_extended") or []
-                items = []
-                for m in media_extended:
-                    m_type = m.get("type", "video")
-                    m_url = m.get("url") or ""
-                    if m_url:
-                        items.append({"type": "video" if m_type == "video" else "photo", "url": m_url})
-                if not items and data.get("video_url"):
-                    items.append({"type": "video", "url": data["video_url"]})
-                if not items and data.get("mediaURLs"):
-                    for u in data["mediaURLs"]:
-                        u_low = u.lower()
-                        is_img = any(u_low.endswith(x) or x in u_low for x in (".jpg", ".jpeg", ".png", ".webp"))
-                        items.append({"type": "photo" if is_img else "video", "url": u})
-                if items:
-                    return {
-                        "title": (data.get("text") or "Twitter Post").strip()[:100],
-                        "author": data.get("user_name") or data.get("user_screen_name") or "Twitter User",
-                        "items": items,
-                    }
-    except Exception:
-        pass
-    return None
+        path = parsed.path.strip("/")
+        endpoints = (
+            f"https://api.fxtwitter.com/{path}",
+            f"https://api.vxtwitter.com/{path}",
+        )
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
+        for ep in endpoints:
+            try:
+                async with session.get(ep, headers=headers, timeout=aiohttp.ClientTimeout(total=7)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        tweet = data.get("tweet") or data
+                        media_obj = tweet.get("media") or {}
+                        videos = media_obj.get("videos") or []
+                        photos = media_obj.get("photos") or []
+                        items = []
 
-async def _fetch_instagram_public(session: aiohttp.ClientSession, url: str) -> dict:
-    clean_url = url.split("?")[0].rstrip("/")
-    endpoints = (
-        ("https://v3.fdownloader.net/api/ajaxSearch", {"k_exp": "", "k_token": "", "q": clean_url}),
-    )
-    for ep, form_data in endpoints:
-        try:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "X-Requested-With": "XMLHttpRequest",
-            }
-            async with session.post(ep, data=form_data, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    if data.get("status") == "ok":
-                        html_text = data.get("data", "")
-                        v_urls = re.findall(r'href="([^"]+)"[^>]*class="[^"]*btn-download[^"]*"', html_text)
-                        if not v_urls:
-                            v_urls = re.findall(r'href="(https?://[^"]+)"', html_text)
-                        valid = [u for u in v_urls if any(x in u for x in ("download", "fbcdn", "cdninstagram"))]
-                        if valid:
-                            items = [{"type": "video", "url": u} for u in dict.fromkeys(valid)]
+                        for v in videos:
+                            if v.get("url"):
+                                items.append({"type": "video", "url": v["url"]})
+                        for p in photos:
+                            if p.get("url"):
+                                items.append({"type": "photo", "url": p["url"]})
+
+                        if not items and tweet.get("video_url"):
+                            items.append({"type": "video", "url": tweet["video_url"]})
+                        if not items and tweet.get("mediaURLs"):
+                            for u in tweet["mediaURLs"]:
+                                u_low = u.lower()
+                                is_img = any(u_low.endswith(x) or x in u_low for x in (".jpg", ".jpeg", ".png", ".webp"))
+                                items.append({"type": "photo" if is_img else "video", "url": u})
+
+                        if items:
+                            author = (tweet.get("author") or {}).get("name") or tweet.get("user_name") or "Twitter User"
+                            title = tweet.get("text") or "Twitter Post"
                             return {
-                                "title": "Instagram Media",
-                                "author": "Instagram Creator",
+                                "title": title.strip()[:100],
+                                "author": author,
                                 "items": items,
                             }
-        except Exception:
-            continue
+            except Exception:
+                continue
+    except Exception:
+        pass
     return None
 
 
@@ -536,16 +629,14 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             except Exception:
                 pass
 
+        if not multi_bundle and is_instagram:
+            multi_bundle = await _fetch_instagram_direct_api(session, target_url)
+
         if not multi_bundle and is_twitter:
             multi_bundle = await _fetch_twitter_api(session, target_url)
 
-        if not multi_bundle and is_instagram:
-            multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
-            if not multi_bundle:
-                multi_bundle = await _fetch_instagram_public(session, target_url)
-
-        if not multi_bundle and not is_youtube:
-            multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
+        if not multi_bundle and is_youtube:
+            multi_bundle = await _fetch_youtube_invidious_api(session, target_url, audio_only=audio_only)
 
         sender = msg.get("from", {})
         if sender.get("first_name"):
@@ -640,13 +731,13 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     return
 
         video_download_url = ""
-        video_title = multi_bundle.get("title", "Social Media Media") if multi_bundle else "Social Media Media"
+        video_title = multi_bundle.get("title", "Social Media Video") if multi_bundle else "Social Media Video"
         author_name = multi_bundle.get("author", "Creator") if multi_bundle else "Creator"
         duration_text = "N/A"
         quality_label = "MP3 Audio" if audio_only else "HD Video"
         music_url = multi_bundle.get("music", "") if multi_bundle else ""
         extra_qualities = []
-        stream_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        stream_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
         if multi_bundle and multi_bundle.get("items"):
             first_item = multi_bundle["items"][0]
@@ -722,12 +813,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         oversized = False
         known_mb = None
 
-        if not is_youtube and await asyncio.to_thread(is_safe_public_url, video_download_url):
+        if await asyncio.to_thread(is_safe_public_url, video_download_url):
             try:
                 dl_start = time.time()
                 chunks = []
                 received_bytes = 0
-                async with session.get(video_download_url, headers=stream_headers) as video_resp:
+                async with session.get(video_download_url, headers=stream_headers, timeout=aiohttp.ClientTimeout(total=55)) as video_resp:
                     if video_resp.status in (200, 206):
                         ctype = (video_resp.headers.get("Content-Type") or "").lower()
                         if "mpegurl" not in ctype and "text/html" not in ctype:
@@ -803,7 +894,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 await delete_message(chat_id, status_msg_id)
             buttons = []
             if video_download_url:
-                buttons.append([{"text": "📥 Direct Stream", "url": video_download_url, "style": "success"}])
+                buttons.append([{"text": "📥 Direct Stream", "url": video_download_url, "style": "success"}],)
             buttons.append([{"text": "🔗 Original Link", "url": target_url, "style": "primary"}])
             buttons.append([config.CLOSE_BUTTON])
             await send_message(
