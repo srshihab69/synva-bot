@@ -64,16 +64,38 @@ DEFAULT_UA = (
 )
 
 
+def _get_ffmpeg_path() -> str:
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        return sys_ff
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            return exe
+    except Exception:
+        pass
+    return ""
+
+
 def _has_ffmpeg() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return bool(_get_ffmpeg_path())
 
 
 def _detect_js_runtime() -> dict:
-    # yt-dlp uses deno by default; node needs explicit enabling
-    if shutil.which("deno"):
-        return {"deno": {}}
-    if shutil.which("node"):
-        return {"node": {}}
+    sys_deno = shutil.which("deno")
+    if sys_deno:
+        return {"deno": {"path": sys_deno}}
+    try:
+        import deno
+        deno_bin = deno.find_deno_bin()
+        if deno_bin and os.path.exists(deno_bin):
+            return {"deno": {"path": deno_bin}}
+    except Exception:
+        pass
+    sys_node = shutil.which("node")
+    if sys_node:
+        return {"node": {"path": sys_node}}
     return {}
 
 
@@ -193,11 +215,14 @@ def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None, url: str 
         "http_chunk_size": 1048576,
         "http_headers": {"User-Agent": DEFAULT_UA},
     }
-    if _has_ffmpeg():
+    ffmpeg_path = _get_ffmpeg_path()
+    if ffmpeg_path:
+        opts["ffmpeg_location"] = ffmpeg_path
         opts["merge_output_format"] = "mp4"
     js_rt = _detect_js_runtime()
     if js_rt:
         opts["js_runtimes"] = js_rt
+        opts["remote_components"] = ["ejs:github"]
 
     if outtmpl is not None:
         opts["outtmpl"] = outtmpl
@@ -455,7 +480,6 @@ def _pick_direct_http_format(info: dict, audio_only: bool = False) -> tuple:
         q_lbl = f"{h}p" if h else "HD Video"
         return best["url"], q_lbl, best.get("http_headers") or {}
 
-    # Never fall back to a video-only stream (acodec == "none" or unknown) to prevent silent videos
     raw_url = info.get("url") or ""
     if (
         raw_url
@@ -611,7 +635,6 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
     if not shortcode:
         return None, "Invalid Instagram post/reel URL (shortcode not found)"
 
-    # Layer 1: Instagram Embed Captioned HTML (no login needed for public embeddable posts/reels)
     embed_urls = (
         f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
         f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
@@ -627,7 +650,6 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
             async with session.get(e_url, headers=embed_headers, timeout=aiohttp.ClientTimeout(total=9)) as resp:
                 if resp.status == 200:
                     body = await resp.text()
-                    # Extract video_url or display_url from embedded JSON
                     v_urls = re.findall(r'"video_url"\s*:\s*"([^"]+)"', body)
                     if not v_urls:
                         v_urls = re.findall(r'class="EmbeddedMediaImage"[^>]+src="([^"]+)"', body)
@@ -654,7 +676,6 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
         except Exception as exc:
             errs.append(f"IG Embed: {_clean_err(exc, 80)}")
 
-    # Layer 2: Instagram GraphQL (current public xdt_shortcode_media fallback)
     gql_headers = {
         "User-Agent": DEFAULT_UA,
         "X-IG-App-ID": "936619743392459",
@@ -707,14 +728,12 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
     except Exception as exc:
         errs.append(f"IG GraphQL: {_clean_err(exc, 80)}")
 
-    # Layer 3: Cobalt API
     cobalt_res, cobalt_err = await _fetch_cobalt_api(session, target, audio_only=audio_only)
     if cobalt_res:
         return cobalt_res, ""
     if _get_cobalt_instances():
         errs.append(f"Cobalt: {cobalt_err}")
 
-    # Layer 4: Meta Proxy Fixers (only active ones; ddinstagram removed)
     fixers = (
         f"https://www.instagramez.com/reel/{shortcode}",
         f"https://www.kkinstagram.com/reel/{shortcode}",
@@ -766,7 +785,6 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
         async with session.get(target, headers=fb_headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
             if resp.status == 200:
                 body = await resp.text()
-                # Facebook native JSON fields always include both video and audio
                 patterns = (
                     r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
                     r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
@@ -1059,7 +1077,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     error_trace.append(f"Cobalt: {c_err}")
 
         elif platform == "facebook":
-            # Try FB Direct Native HTML first (fast + guaranteed audio), backup is yt-dlp+ffmpeg
             multi_bundle, err = await _fetch_facebook_direct_api(session, target_url)
             if err:
                 error_trace.append(f"FB Direct: {err}")
@@ -1078,11 +1095,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             else f"<code>{html.escape(buyer_display)}</code>"
         )
 
-        # Multi-item Album / Carousel Delivery
         if multi_bundle and len(multi_bundle.get("items", [])) > 1 and not audio_only:
             items = multi_bundle["items"][:10]
+            album_title = multi_bundle.get("title") or "Media Album"
+            album_author = multi_bundle.get("author") or "Creator"
             await update_status(
-                multi_bundle.get("title", "Media Album")[:40],
+                album_title[:40],
                 f"Fetching {len(items)} album items concurrently...",
                 48,
                 force=True,
@@ -1114,15 +1132,15 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
             if valid_downloaded:
                 await update_status(
-                    multi_bundle.get("title", "Media Album")[:40],
+                    album_title[:40],
                     f"Uploading {len(valid_downloaded)} items to Telegram...",
                     88,
                     force=True,
                 )
 
                 album_caption = (
-                    f"<blockquote>🖼️ <b>{html.escape(multi_bundle.get('title', 'Media Album')[:150])}</b></blockquote>\n"
-                    f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(multi_bundle.get('author', 'Creator'))}</code>\n"
+                    f"<blockquote>🖼️ <b>{html.escape(album_title[:150])}</b></blockquote>\n"
+                    f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(album_author)}</code>\n"
                     f"├─ 📦 <b>Items:</b> <code>{len(valid_downloaded)}</code>\n"
                     f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
                 )
@@ -1166,7 +1184,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 item_errs = ", ".join(d[3] for d in downloaded if d[3])
                 error_trace.append(f"Album fetch failed: {item_errs}")
 
-        # Single Media Pipeline
         video_download_url = ""
         video_title = (multi_bundle.get("title") or "Social Media Video") if multi_bundle else "Social Media Video"
         author_name = (multi_bundle.get("author") or "Creator") if multi_bundle else "Creator"
@@ -1179,7 +1196,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         if multi_bundle and multi_bundle.get("items"):
             video_download_url = multi_bundle["items"][0].get("url", "")
 
-        # Extract metadata via yt-dlp when no direct URL yet (especially YouTube, Reddit, Pinterest, FB backup, IG backup)
         if not video_download_url:
             await update_status(video_title[:45], "Extracting streams via yt-dlp engine...", 28, force=True)
             info, ytdlp_info_err = await asyncio.to_thread(_extract_ytdlp_info, target_url, audio_only)
@@ -1189,7 +1205,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 video_title = (info.get("title") or video_title).strip()
                 author_name = info.get("uploader") or info.get("channel") or author_name
                 duration_text = format_duration(info.get("duration"))
-                # For YouTube, skip raw aiohttp googlevideo.com download (often 403) and let yt-dlp engine download+merge
                 if platform != "youtube":
                     picked_url, picked_q, picked_headers = _pick_direct_http_format(info, audio_only=audio_only)
                     video_download_url = picked_url
@@ -1222,7 +1237,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         oversized = False
         known_mb = None
 
-        # Step 1: Fast Async Stream Download (when a direct muxed URL is available)
         if video_download_url and await asyncio.to_thread(is_safe_public_url, video_download_url):
             await update_status(video_title[:45], "Downloading stream...", 45, force=True)
             await send_chat_action(chat_id, chat_action_name)
@@ -1273,7 +1287,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 error_trace.append(f"Direct stream error: {_clean_err(exc, 100)}")
                 media_bytes = None
 
-        # Step 2: High-Performance yt-dlp + FFmpeg Engine (Primary for YT/FB DASH/Reddit, Backup for others)
         if media_bytes is None and not oversized:
             await update_status(video_title[:45], "Downloading & merging via yt-dlp engine...", 62, force=True)
             await send_chat_action(chat_id, chat_action_name)
@@ -1292,7 +1305,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if dl_err:
                 error_trace.append(f"yt-dlp download: {dl_err}")
 
-        # Step 3: YouTube Final Backup (Cobalt / Invidious) if yt-dlp failed
         if media_bytes is None and not oversized and platform == "youtube":
             await update_status(video_title[:45], "Trying YouTube backup APIs...", 76, force=True)
             yt_bk, c_err = await _fetch_cobalt_api(session, target_url, audio_only=audio_only)
