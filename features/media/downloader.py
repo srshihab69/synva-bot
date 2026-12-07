@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -46,6 +46,14 @@ SOCIAL_MEDIA_DOMAINS = (
     "pin.it",
     "reddit.com",
     "v.redd.it",
+)
+
+COBALT_SERVERS = (
+    "https://api.cobalt.tools",
+    "https://co.wuk.sh/api/json",
+    "https://cobalt.kwiatekm.pl/api/json",
+    "https://api.wuk.sh",
+    "https://cobalt-api.kellr.club/api/json",
 )
 
 
@@ -306,6 +314,113 @@ def _pick_direct_http_format(info: dict, audio_only: bool = False) -> tuple:
     return "", "", {}
 
 
+async def _fetch_cobalt_multi(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> dict:
+    payload = {
+        "url": url,
+        "videoQuality": "1080",
+        "audioFormat": "mp3",
+        "downloadMode": "audio" if audio_only else "auto",
+    }
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    for server in COBALT_SERVERS:
+        try:
+            post_url = server if server.endswith("/json") else f"{server.rstrip('/')}/"
+            async with session.post(post_url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status in (200, 201):
+                    data = await resp.json(content_type=None)
+                    st = data.get("status")
+                    if st in ("tunnel", "redirect", "stream", "success") and data.get("url"):
+                        return {
+                            "title": data.get("filename") or "Social Media Media",
+                            "author": "Creator",
+                            "items": [{"type": "audio" if audio_only else "video", "url": data["url"]}],
+                        }
+                    if st == "picker" and data.get("picker"):
+                        items = []
+                        for p in data["picker"]:
+                            p_url = p.get("url") or ""
+                            p_type = p.get("type") or "video"
+                            if p_url:
+                                items.append({"type": "audio" if audio_only else p_type, "url": p_url})
+                        if items:
+                            return {
+                                "title": data.get("filename") or "Social Media Album",
+                                "author": "Creator",
+                                "items": items,
+                            }
+        except Exception:
+            continue
+    return None
+
+
+async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> dict:
+    try:
+        parsed = urlparse(url)
+        api_url = f"https://api.vxtwitter.com{parsed.path}"
+        async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                media_extended = data.get("media_extended") or []
+                items = []
+                for m in media_extended:
+                    m_type = m.get("type", "video")
+                    m_url = m.get("url") or ""
+                    if m_url:
+                        items.append({"type": "video" if m_type == "video" else "photo", "url": m_url})
+                if not items and data.get("video_url"):
+                    items.append({"type": "video", "url": data["video_url"]})
+                if not items and data.get("mediaURLs"):
+                    for u in data["mediaURLs"]:
+                        u_low = u.lower()
+                        is_img = any(u_low.endswith(x) or x in u_low for x in (".jpg", ".jpeg", ".png", ".webp"))
+                        items.append({"type": "photo" if is_img else "video", "url": u})
+                if items:
+                    return {
+                        "title": (data.get("text") or "Twitter Post").strip()[:100],
+                        "author": data.get("user_name") or data.get("user_screen_name") or "Twitter User",
+                        "items": items,
+                    }
+    except Exception:
+        pass
+    return None
+
+
+async def _fetch_instagram_public(session: aiohttp.ClientSession, url: str) -> dict:
+    clean_url = url.split("?")[0].rstrip("/")
+    endpoints = (
+        ("https://v3.fdownloader.net/api/ajaxSearch", {"k_exp": "", "k_token": "", "q": clean_url}),
+    )
+    for ep, form_data in endpoints:
+        try:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "X-Requested-With": "XMLHttpRequest",
+            }
+            async with session.post(ep, data=form_data, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if data.get("status") == "ok":
+                        html_text = data.get("data", "")
+                        v_urls = re.findall(r'href="([^"]+)"[^>]*class="[^"]*btn-download[^"]*"', html_text)
+                        if not v_urls:
+                            v_urls = re.findall(r'href="(https?://[^"]+)"', html_text)
+                        valid = [u for u in v_urls if any(x in u for x in ("download", "fbcdn", "cdninstagram"))]
+                        if valid:
+                            items = [{"type": "video", "url": u} for u in dict.fromkeys(valid)]
+                            return {
+                                "title": "Instagram Media",
+                                "author": "Instagram Creator",
+                                "items": items,
+                            }
+        except Exception:
+            continue
+    return None
+
+
 async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: bool = False):
     session = get_session()
     msg_id = msg["message_id"]
@@ -373,46 +488,171 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             )
             return
 
-        is_tiktok = "tiktok.com" in target_url.lower() or "vm.tiktok.com" in target_url.lower()
-        is_youtube = "youtube.com" in target_url.lower() or "youtu.be" in target_url.lower()
+        t_low = target_url.lower()
+        is_tiktok = "tiktok.com" in t_low or "vm.tiktok.com" in t_low
+        is_instagram = "instagram.com" in t_low or "instagr.am" in t_low
+        is_twitter = "twitter.com" in t_low or "x.com" in t_low
+        is_youtube = "youtube.com" in t_low or "youtu.be" in t_low
+
         if is_tiktok and "?" in target_url:
             target_url = target_url.split("?", 1)[0]
 
         await update_status(f"{config.BOT_NAME} • Media Engine", "Resolving media metadata...", 15)
         await send_chat_action(chat_id, chat_action_name)
 
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        images = []
-        video_download_url = ""
-        video_title = "Media Video"
-        author_name = "Creator"
-        duration_text = "N/A"
-        quality_label = "Audio" if audio_only else "HD Video"
-        music_url = ""
-        extra_qualities = []
-        stream_headers = dict(headers)
+        multi_bundle = None
 
         if is_tiktok:
             try:
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
                 async with session.get(
                     f"https://www.tikwm.com/api/?url={quote(target_url, safe='')}",
                     headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=8),
                 ) as api_resp:
                     api_data = await api_resp.json(content_type=None)
                 data = api_data.get("data") if api_data and api_data.get("code") == 0 else None
                 if data:
-                    images = (data.get("images") or []) if not audio_only else []
-                    video_download_url = (data.get("music") or "") if audio_only else (data.get("hdplay") or data.get("play") or "")
-                    video_title = (data.get("title") or "TikTok Video").strip()
-                    author = data.get("author") or {}
-                    author_name = author.get("nickname") or author.get("unique_id") or "Unknown Creator"
-                    duration_text = format_duration(data.get("duration"))
-                    quality_label = "MP3 Audio" if audio_only else ("HD Video" if data.get("hdplay") else "Standard Video")
-                    music_url = data.get("music") or ""
+                    author_info = data.get("author") or {}
+                    author_name = author_info.get("nickname") or author_info.get("unique_id") or "TikTok Creator"
+                    t_title = (data.get("title") or "TikTok Video").strip()
+                    imgs = data.get("images") or []
+                    if imgs and not audio_only:
+                        multi_bundle = {
+                            "title": t_title,
+                            "author": author_name,
+                            "items": [{"type": "photo", "url": u} for u in imgs],
+                            "music": data.get("music") or "",
+                        }
+                    else:
+                        v_u = (data.get("music") or "") if audio_only else (data.get("hdplay") or data.get("play") or "")
+                        if v_u:
+                            multi_bundle = {
+                                "title": t_title,
+                                "author": author_name,
+                                "items": [{"type": "audio" if audio_only else "video", "url": v_u}],
+                                "music": data.get("music") or "",
+                            }
             except Exception:
                 pass
 
-        if not images and not video_download_url:
+        if not multi_bundle and is_twitter:
+            multi_bundle = await _fetch_twitter_api(session, target_url)
+
+        if not multi_bundle and is_instagram:
+            multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
+            if not multi_bundle:
+                multi_bundle = await _fetch_instagram_public(session, target_url)
+
+        if not multi_bundle and not is_youtube:
+            multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
+
+        sender = msg.get("from", {})
+        if sender.get("first_name"):
+            buyer_display = f"{sender['first_name']}{' ' + sender['last_name'] if sender.get('last_name') else ''}"
+        elif sender.get("username"):
+            buyer_display = f"@{sender['username']}"
+        else:
+            buyer_display = "User"
+
+        buyer_html = (
+            f'<a href="https://t.me/{html.escape(sender["username"], quote=True)}">{html.escape(buyer_display)}</a>'
+            if sender.get("username")
+            else f"<code>{html.escape(buyer_display)}</code>"
+        )
+
+        if multi_bundle and len(multi_bundle.get("items", [])) > 1 and not audio_only:
+            items = multi_bundle["items"][:10]
+            await update_status(
+                multi_bundle.get("title", "Media Album")[:40],
+                f"Fetching {len(items)} media items in album...",
+                50,
+            )
+
+            sem = asyncio.Semaphore(4)
+
+            async def fetch_item(idx: int, it: dict):
+                async with sem:
+                    try:
+                        async with session.get(
+                            it["url"],
+                            headers={"User-Agent": "Mozilla/5.0"},
+                            timeout=aiohttp.ClientTimeout(total=20),
+                        ) as r:
+                            if r.status in (200, 206):
+                                b = await r.read()
+                                if len(b) <= config.MAX_UPLOAD_BYTES:
+                                    return (idx, it["type"], b)
+                    except Exception:
+                        pass
+                return (idx, it["type"], None)
+
+            downloaded = await asyncio.gather(*(fetch_item(i, it) for i, it in enumerate(items)))
+            valid_downloaded = [d for d in downloaded if d[2]]
+
+            if valid_downloaded:
+                await update_status(
+                    multi_bundle.get("title", "Media Album")[:40],
+                    f"Uploading {len(valid_downloaded)} media items...",
+                    88,
+                )
+
+                album_caption = (
+                    f"<blockquote>🖼️ <b>{html.escape(multi_bundle.get('title', 'Media Album')[:150])}</b></blockquote>\n"
+                    f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(multi_bundle.get('author', 'Creator'))}</code>\n"
+                    f"├─ 📦 <b>Items:</b> <code>{len(valid_downloaded)}</code>\n"
+                    f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
+                )
+
+                form = aiohttp.FormData()
+                form.add_field("chat_id", str(chat_id))
+                form.add_field("reply_parameters", json.dumps(reply_params(msg_id)))
+
+                media_entries = []
+                for idx, m_type, m_bytes in valid_downloaded:
+                    ext = "mp4" if m_type == "video" else "jpg"
+                    field_name = f"file_{idx}"
+                    form.add_field(field_name, m_bytes, filename=f"item_{idx}.{ext}")
+                    entry = {"type": m_type, "media": f"attach://{field_name}"}
+                    if idx == 0:
+                        entry["caption"] = album_caption
+                        entry["parse_mode"] = "HTML"
+                    media_entries.append(entry)
+
+                form.add_field("media", json.dumps(media_entries))
+                send_res = await tg_api("sendMediaGroup", form_data=form)
+
+                if send_res and send_res.get("ok"):
+                    if status_msg_id:
+                        await delete_message(chat_id, status_msg_id)
+                    buttons = [[{"text": "🔗 Original Link", "url": target_url, "style": "primary"}]]
+                    if multi_bundle.get("music"):
+                        buttons.append([{"text": "🎵 Download Audio", "url": multi_bundle["music"], "style": "success"}])
+                    buttons.append([config.CLOSE_BUTTON])
+                    await send_message(
+                        chat_id,
+                        f"<blockquote>✅ <b>Album Delivered ({len(valid_downloaded)} items)</b></blockquote>",
+                        parse_mode="HTML",
+                        reply_markup={"inline_keyboard": buttons},
+                        reply_to_message_id=msg_id,
+                    )
+                    config.bot_stats["tiktok_downloads"] += 1
+                    return
+
+        video_download_url = ""
+        video_title = multi_bundle.get("title", "Social Media Media") if multi_bundle else "Social Media Media"
+        author_name = multi_bundle.get("author", "Creator") if multi_bundle else "Creator"
+        duration_text = "N/A"
+        quality_label = "MP3 Audio" if audio_only else "HD Video"
+        music_url = multi_bundle.get("music", "") if multi_bundle else ""
+        extra_qualities = []
+        stream_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+        if multi_bundle and multi_bundle.get("items"):
+            first_item = multi_bundle["items"][0]
+            video_download_url = first_item.get("url", "")
+
+        if not video_download_url:
             info = await asyncio.to_thread(_extract_ytdlp_info, target_url, audio_only)
             if info:
                 if info.get("entries"):
@@ -444,14 +684,14 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     audio_u, _, _ = _pick_direct_http_format(info, audio_only=True)
                     music_url = audio_u
 
-        if not images and not video_download_url:
+        if not video_download_url:
             if status_msg_id:
                 await delete_message(chat_id, status_msg_id)
             await send_message(
                 chat_id,
                 (
-                    f"<blockquote>⚠️ <b>Could not extract direct stream.</b></blockquote>\n"
-                    f"<blockquote>🔗 Open directly via the link below.</blockquote>"
+                    f"<blockquote>⚠️ <b>Could not extract stream.</b></blockquote>\n"
+                    f"<blockquote>🔗 Open directly via the original link below:</blockquote>"
                 ),
                 parse_mode="HTML",
                 reply_markup={
@@ -462,72 +702,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 },
                 reply_to_message_id=msg_id,
             )
-            return
-
-        sender = msg.get("from", {})
-        if sender.get("first_name"):
-            buyer_display = f"{sender['first_name']}{' ' + sender['last_name'] if sender.get('last_name') else ''}"
-        elif sender.get("username"):
-            buyer_display = f"@{sender['username']}"
-        else:
-            buyer_display = "User"
-
-        buyer_html = (
-            f'<a href="https://t.me/{html.escape(sender["username"], quote=True)}">{html.escape(buyer_display)}</a>'
-            if sender.get("username")
-            else f"<code>{html.escape(buyer_display)}</code>"
-        )
-
-        if images:
-            stop_action.set()
-            await action_task
-            stop_action = asyncio.Event()
-            action_task = asyncio.create_task(keep_chat_action(chat_id, "upload_photo", stop_action))
-
-            await update_status(video_title[:50], f"Uploading {len(images)} slideshow photos...", 85)
-            await send_chat_action(chat_id, "upload_photo")
-
-            slide_caption = (
-                f"<blockquote>🖼️ <b>{html.escape(video_title[:160])}</b></blockquote>\n"
-                f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(author_name)}</code>\n"
-                f"├─ 🖼️ <b>Photos:</b> <code>{len(images)}</code>\n"
-                f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
-            )
-
-            for i in range(0, len(images), 10):
-                batch = images[i : i + 10]
-                media_group = []
-                for idx, img_url in enumerate(batch):
-                    item = {"type": "photo", "media": img_url}
-                    if i == 0 and idx == 0:
-                        item["caption"] = slide_caption
-                        item["parse_mode"] = "HTML"
-                    media_group.append(item)
-                await tg_api(
-                    "sendMediaGroup",
-                    {
-                        "chat_id": chat_id,
-                        "media": media_group,
-                        "reply_parameters": reply_params(msg_id),
-                    },
-                )
-
-            if status_msg_id:
-                await delete_message(chat_id, status_msg_id)
-
-            buttons = [[{"text": "🔗 Original Link", "url": target_url, "style": "primary"}]]
-            if music_url:
-                buttons.append([{"text": "🎵 Download Audio", "url": music_url, "style": "success"}])
-            buttons.append([config.CLOSE_BUTTON])
-
-            await send_message(
-                chat_id,
-                f"<blockquote>✅ <b>Slideshow Delivered ({len(images)} photos)</b></blockquote>",
-                parse_mode="HTML",
-                reply_markup={"inline_keyboard": buttons},
-                reply_to_message_id=msg_id,
-            )
-            config.bot_stats["tiktok_downloads"] += 1
             return
 
         def build_caption(size_label: str) -> str:
@@ -541,7 +715,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
             )
 
-        await update_status(video_title[:50], "Downloading media stream...", 40)
+        await update_status(video_title[:45], "Downloading media stream...", 45)
         await send_chat_action(chat_id, chat_action_name)
 
         media_bytes = None
@@ -562,7 +736,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                                 oversized = True
                                 known_mb = content_length / (1024 * 1024)
                             else:
-                                last_reported = 40.0
+                                last_reported = 45.0
                                 async for chunk in video_resp.content.iter_chunked(65536):
                                     received_bytes += len(chunk)
                                     if received_bytes > config.MAX_UPLOAD_BYTES:
@@ -572,7 +746,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                                         break
                                     chunks.append(chunk)
                                     if content_length > 0:
-                                        dl_percent = 40.0 + (received_bytes / content_length) * 40.0
+                                        dl_percent = 45.0 + (received_bytes / content_length) * 45.0
                                         if dl_percent - last_reported >= 8.0:
                                             last_reported = dl_percent
                                             cur_mb = received_bytes / (1024 * 1024)
@@ -580,7 +754,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                                             dl_elapsed = max(time.time() - dl_start, 0.1)
                                             speed_mb = (received_bytes / (1024 * 1024)) / dl_elapsed
                                             await update_status(
-                                                video_title[:50],
+                                                video_title[:45],
                                                 f"Downloading ({cur_mb:.1f} / {tot_mb:.1f} MB)...",
                                                 dl_percent,
                                                 f"{speed_mb:.1f} MB/s",
@@ -592,7 +766,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 media_bytes = None
 
         if media_bytes is None and not oversized:
-            await update_status(video_title[:50], "Fetching via direct engine...", 65)
+            await update_status(video_title[:45], "Fetching via secondary engine...", 70)
             media_bytes, dl_info = await asyncio.to_thread(_download_ytdlp_file, target_url, audio_only)
             if media_bytes is None and dl_info:
                 fsize = dl_info.get("filesize") or dl_info.get("filesize_approx") or 0
@@ -616,7 +790,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             await send_message(
                 chat_id,
                 build_caption(size_label)
-                + f"\n<blockquote>⚠️ <b>File exceeds {config.MAX_UPLOAD_MB}MB chat limit!</b> Use the direct download buttons below.</blockquote>",
+                + f"\n<blockquote>⚠️ <b>File exceeds {config.MAX_UPLOAD_MB}MB chat limit!</b> Use direct buttons:</blockquote>",
                 parse_mode="HTML",
                 reply_markup={"inline_keyboard": buttons},
                 reply_to_message_id=msg_id,
@@ -635,7 +809,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             await send_message(
                 chat_id,
                 build_caption("External Stream")
-                + "\n<blockquote>⚠️ <b>Direct upload restricted by platform.</b> Use the link buttons below!</blockquote>",
+                + "\n<blockquote>⚠️ <b>Direct upload restricted.</b> Use link buttons below:</blockquote>",
                 parse_mode="HTML",
                 reply_markup={"inline_keyboard": buttons},
                 reply_to_message_id=msg_id,
@@ -644,7 +818,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
         size_in_mb = len(media_bytes) / (1024 * 1024)
 
-        await update_status(video_title[:50], "Uploading to Telegram...", 100)
+        await update_status(video_title[:45], "Uploading to Telegram...", 100)
         await asyncio.sleep(0.25)
         await send_chat_action(chat_id, chat_action_name)
 
