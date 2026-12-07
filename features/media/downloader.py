@@ -56,6 +56,13 @@ COBALT_SERVERS = (
     "https://cobalt-api.kellr.club/api/json",
 )
 
+YT_BACKUP_ENDPOINTS = (
+    "https://pipedapi.kavin.rocks/streams/",
+    "https://api.piped.video/streams/",
+    "https://inv.tux.pizza/api/v1/videos/",
+    "https://invidious.nerdvpn.de/api/v1/videos/",
+)
+
 
 def is_supported_social_url(text: str) -> bool:
     low = text.lower()
@@ -90,6 +97,11 @@ def _get_cookie_file() -> str:
         return ""
 
 
+def _extract_youtube_id(url: str) -> str:
+    m = re.search(r"(?:v=|\/|youtu\.be\/|embed\/|shorts\/)([0-9A-Za-z_-]{11})", url)
+    return m.group(1) if m else ""
+
+
 def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None) -> dict:
     opts = {
         "quiet": True,
@@ -97,9 +109,12 @@ def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None) -> dict:
         "noplaylist": True,
         "skip_download": outtmpl is None,
         "format": fmt,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["tv", "android_vr", "mweb", "web"],
+                "player_client": ["android", "ios", "mweb", "tv"],
+                "skip": ["hls", "dash"],
             }
         },
     }
@@ -335,7 +350,7 @@ async def _fetch_cobalt_multi(session: aiohttp.ClientSession, url: str, audio_on
                     st = data.get("status")
                     if st in ("tunnel", "redirect", "stream", "success") and data.get("url"):
                         return {
-                            "title": data.get("filename") or "Social Media Media",
+                            "title": data.get("filename") or "Social Media Video",
                             "author": "Creator",
                             "items": [{"type": "audio" if audio_only else "video", "url": data["url"]}],
                         }
@@ -351,6 +366,51 @@ async def _fetch_cobalt_multi(session: aiohttp.ClientSession, url: str, audio_on
                                 "title": data.get("filename") or "Social Media Album",
                                 "author": "Creator",
                                 "items": items,
+                            }
+        except Exception:
+            continue
+    return None
+
+
+async def _fetch_youtube_stream_api(session: aiohttp.ClientSession, url: str, audio_only: bool = False) -> dict:
+    vid_id = _extract_youtube_id(url)
+    if not vid_id:
+        return None
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    for base_ep in YT_BACKUP_ENDPOINTS:
+        try:
+            api_url = f"{base_ep}{vid_id}"
+            async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=7)) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    title = data.get("title") or "YouTube Video"
+                    author = data.get("uploader") or data.get("author") or "YouTube Creator"
+
+                    if audio_only:
+                        a_streams = data.get("audioStreams") or []
+                        if a_streams:
+                            best_a = sorted(a_streams, key=lambda x: x.get("bitrate") or 0, reverse=True)[0]
+                            return {
+                                "title": title,
+                                "author": author,
+                                "items": [{"type": "audio", "url": best_a.get("url")}],
+                            }
+
+                    v_streams = data.get("videoStreams") or data.get("formatStreams") or []
+                    if v_streams:
+                        valid_v = [
+                            s for s in v_streams
+                            if s.get("url") and not s.get("videoOnly") and s.get("mimeType", "").startswith("video/mp4")
+                        ]
+                        if not valid_v:
+                            valid_v = [s for s in v_streams if s.get("url") and s.get("mimeType", "").startswith("video/mp4")]
+                        if valid_v:
+                            best_v = sorted(valid_v, key=lambda x: x.get("height") or 0, reverse=True)[0]
+                            return {
+                                "title": title,
+                                "author": author,
+                                "items": [{"type": "video", "url": best_v.get("url")}],
                             }
         except Exception:
             continue
@@ -544,7 +604,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if not multi_bundle:
                 multi_bundle = await _fetch_instagram_public(session, target_url)
 
-        if not multi_bundle and not is_youtube:
+        if not multi_bundle and is_youtube:
+            multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
+            if not multi_bundle:
+                multi_bundle = await _fetch_youtube_stream_api(session, target_url, audio_only=audio_only)
+
+        if not multi_bundle:
             multi_bundle = await _fetch_cobalt_multi(session, target_url, audio_only=audio_only)
 
         sender = msg.get("from", {})
@@ -640,7 +705,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     return
 
         video_download_url = ""
-        video_title = multi_bundle.get("title", "Social Media Media") if multi_bundle else "Social Media Media"
+        video_title = multi_bundle.get("title", "Social Media Video") if multi_bundle else "Social Media Video"
         author_name = multi_bundle.get("author", "Creator") if multi_bundle else "Creator"
         duration_text = "N/A"
         quality_label = "MP3 Audio" if audio_only else "HD Video"
@@ -722,12 +787,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         oversized = False
         known_mb = None
 
-        if not is_youtube and await asyncio.to_thread(is_safe_public_url, video_download_url):
+        if await asyncio.to_thread(is_safe_public_url, video_download_url):
             try:
                 dl_start = time.time()
                 chunks = []
                 received_bytes = 0
-                async with session.get(video_download_url, headers=stream_headers) as video_resp:
+                async with session.get(video_download_url, headers=stream_headers, timeout=aiohttp.ClientTimeout(total=55)) as video_resp:
                     if video_resp.status in (200, 206):
                         ctype = (video_resp.headers.get("Content-Type") or "").lower()
                         if "mpegurl" not in ctype and "text/html" not in ctype:
