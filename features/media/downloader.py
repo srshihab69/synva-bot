@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import time
 import uuid
 from urllib.parse import quote, urlparse
@@ -123,11 +124,60 @@ def _detect_js_runtime() -> dict:
 
 def _clean_err(err: object, limit: int = 180) -> str:
     txt = ANSI_RE.sub("", str(err or "Unknown error"))
+    txt = re.sub(r";\s*please report this issue on https?://\S+.*$", "", txt, flags=re.I)
     txt = redact_secret(txt)
     txt = re.sub(r"\s+", " ", txt).strip()
     if len(txt) > limit:
         txt = txt[: limit - 3] + "..."
     return txt
+
+
+def _decode_json_str(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        return json.loads(f'"{raw}"')
+    except Exception:
+        return html.unescape(raw.replace("\\/", "/"))
+
+
+def _probe_mp4_duration(data: bytes) -> str:
+    if not data or len(data) < 40:
+        return "N/A"
+    chunks = [data[:262144]]
+    if len(data) > 262144:
+        chunks.append(data[-262144:])
+    for chunk in chunks:
+        start = 0
+        while True:
+            idx = chunk.find(b"mvhd", start)
+            if idx == -1 or idx + 36 > len(chunk):
+                break
+            if idx >= 4:
+                try:
+                    box_size = struct.unpack(">I", chunk[idx - 4 : idx])[0]
+                    if box_size not in (108, 120):
+                        start = idx + 4
+                        continue
+                except Exception:
+                    pass
+            ver = chunk[idx + 4]
+            try:
+                if ver == 0 and idx + 24 <= len(chunk):
+                    timescale, dur = struct.unpack(">II", chunk[idx + 16 : idx + 24])
+                elif ver == 1 and idx + 36 <= len(chunk):
+                    timescale, dur = struct.unpack(">IQ", chunk[idx + 24 : idx + 36])
+                else:
+                    start = idx + 4
+                    continue
+                if timescale > 0 and dur > 0:
+                    secs = dur / timescale
+                    if 0.5 <= secs <= 86400:
+                        return format_duration(secs)
+            except Exception:
+                pass
+            start = idx + 4
+    return "N/A"
 
 
 def is_supported_social_url(text: str) -> bool:
@@ -228,6 +278,7 @@ def _build_ydl_opts(
     ydl_logger: _YdlLogger = None,
     use_cookies: bool = True,
     yt_clients: list = None,
+    size_guard: bool = False,
 ) -> dict:
     platform = _detect_platform(url) if url else "youtube"
     opts = {
@@ -238,10 +289,11 @@ def _build_ydl_opts(
         "format": fmt,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        "socket_timeout": 15,
-        "retries": 3,
-        "fragment_retries": 3,
-        "concurrent_fragment_downloads": 4,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 8,
+        "retries": 1,
+        "fragment_retries": 2,
+        "concurrent_fragment_downloads": 6,
         "http_chunk_size": 1048576,
     }
     if ydl_logger is not None:
@@ -257,8 +309,20 @@ def _build_ydl_opts(
     if yt_clients:
         opts["extractor_args"] = {"youtube": {"player_client": yt_clients}}
 
+    proxy_url = getattr(config, "YT_PROXY", "") or os.getenv("YT_PROXY", "")
+    if proxy_url:
+        opts["proxy"] = proxy_url
+
     if outtmpl is not None:
         opts["outtmpl"] = outtmpl
+    if size_guard:
+        def _size_hook(d):
+            if d.get("status") == "downloading":
+                tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                if tot > config.MAX_UPLOAD_BYTES:
+                    raise yt_dlp.utils.DownloadError(f"FILE_TOO_LARGE:{tot}")
+
+        opts["progress_hooks"] = [_size_hook]
     if flat:
         opts["extract_flat"] = True
 
@@ -276,7 +340,7 @@ def _extract_ytdlp_info(url: str, audio_only: bool = False) -> tuple:
     elif has_ff:
         fmt = (
             "best[ext=mp4][vcodec!=none][acodec!=none][filesize<45M]/"
-            "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/"
+            "bestvideo[ext=mp4][height<=720][filesize<38M]+bestaudio[ext=m4a][filesize<10M]/"
             "18/"
             "best[ext=mp4][vcodec!=none][acodec!=none]/"
             "bestvideo[height<=720]+bestaudio/"
@@ -292,27 +356,19 @@ def _extract_ytdlp_info(url: str, audio_only: bool = False) -> tuple:
             "best"
         )
 
-    platform = _detect_platform(url)
-    strategies = [(True, None)]
-    if platform == "youtube":
-        strategies.append((False, ["android_vr", "tv_simply", "web"]))
-        strategies.append((False, ["web_embedded", "tv_downgraded"]))
-
-    last_err = ""
-    for use_ck, clients in strategies:
-        ydl_log = _YdlLogger()
-        try:
-            opts = _build_ydl_opts(fmt, url=url, ydl_logger=ydl_log, use_cookies=use_ck, yt_clients=clients)
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if info:
-                    return info, ""
-        except Exception as exc:
-            err = _clean_err(exc)
-            if ydl_log.warnings:
-                err = f"{err} | Warn: {ydl_log.warnings[-1]}"
-            last_err = err
-    return None, last_err
+    ydl_log = _YdlLogger()
+    try:
+        opts = _build_ydl_opts(fmt, url=url, ydl_logger=ydl_log, use_cookies=True)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info:
+                return info, ""
+    except Exception as exc:
+        err = _clean_err(exc)
+        if ydl_log.warnings:
+            err = f"{err} | Warn: {ydl_log.warnings[-1]}"
+        return None, err
+    return None, "Empty metadata from yt-dlp"
 
 
 def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
@@ -321,11 +377,11 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
     has_ff = _has_ffmpeg()
 
     if audio_only:
-        fmt = "bestaudio[ext=m4a]/bestaudio/18/best"
+        fmt = "bestaudio[ext=m4a][filesize<45M]/bestaudio[filesize<45M]/bestaudio[ext=m4a]/bestaudio/18/best"
     elif has_ff:
         fmt = (
             "best[ext=mp4][vcodec!=none][acodec!=none][filesize<45M]/"
-            "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/"
+            "bestvideo[ext=mp4][height<=720][filesize<38M]+bestaudio[ext=m4a][filesize<10M]/"
             "18/"
             "bestvideo[height<=720]+bestaudio/"
             "best[ext=mp4][vcodec!=none][acodec!=none]/"
@@ -344,8 +400,7 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
     platform = _detect_platform(url)
     strategies = [(True, None)]
     if platform == "youtube":
-        strategies.append((False, ["android_vr", "tv_simply", "web"]))
-        strategies.append((False, ["web_embedded", "tv_downgraded"]))
+        strategies.append((False, ["tv", "web_safari", "mweb"]))
 
     info = None
     last_err = ""
@@ -365,6 +420,7 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
                     ydl_logger=ydl_log,
                     use_cookies=use_ck,
                     yt_clients=clients,
+                    size_guard=True,
                 )
                 if audio_only and has_ff:
                     opts["postprocessors"] = [
@@ -394,6 +450,12 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
                     data = f.read()
                 return data, info, ext, ""
             except Exception as exc:
+                raw_exc = str(exc)
+                if "FILE_TOO_LARGE:" in raw_exc:
+                    m = re.search(r"FILE_TOO_LARGE:(\d+)", raw_exc)
+                    tot_b = int(m.group(1)) if m else config.MAX_UPLOAD_BYTES + 1
+                    mb = tot_b / (1024 * 1024)
+                    return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
                 err_msg = _clean_err(exc)
                 if ydl_log.warnings:
                     err_msg = f"{err_msg} | Warn: {ydl_log.warnings[-1]}"
@@ -615,7 +677,7 @@ async def _fetch_cobalt_api(session: aiohttp.ClientSession, url: str, audio_only
                 f"{base}/",
                 json=payload,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=12),
+                timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 data = await resp.json(content_type=None)
                 if not isinstance(data, dict):
@@ -724,7 +786,7 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
     }
     for e_url in embed_urls:
         try:
-            async with session.get(e_url, headers=embed_headers, timeout=aiohttp.ClientTimeout(total=9)) as resp:
+            async with session.get(e_url, headers=embed_headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                 if resp.status == 200:
                     body = await resp.text()
                     v_urls = re.findall(r'"video_url"\s*:\s*"([^"]+)"', body)
@@ -734,19 +796,18 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
                         v_urls = re.findall(r'<video[^>]+src="([^"]+)"', body)
 
                     if v_urls:
-                        clean_v = v_urls[0].replace("\\u0026", "&").replace("\\/", "/")
-                        clean_v = html.unescape(clean_v)
+                        clean_v = _decode_json_str(v_urls[0])
                         if clean_v.startswith("http"):
                             author_m = re.search(r'"username"\s*:\s*"([^"]+)"', body) or re.search(
                                 r'class="UsernameText"[^>]*>([^<]+)<', body
                             )
-                            author = html.unescape(author_m.group(1)).strip() if author_m else "Instagram Creator"
+                            author = _decode_json_str(author_m.group(1)).strip() if author_m else "Instagram Creator"
                             cap_m = re.search(r'class="Caption"[^>]*>.*?<br\s*/?>(.*?)</div>', body, re.S)
                             cap_txt = re.sub(r"<[^>]+>", "", cap_m.group(1)).strip() if cap_m else ""
                             dur_m = re.search(r'"video_duration"\s*:\s*([0-9.]+)', body)
                             dur_str = format_duration(float(dur_m.group(1))) if dur_m else "N/A"
                             return {
-                                "title": html.unescape(cap_txt)[:120] or f"Instagram Reel ({shortcode})",
+                                "title": html.unescape(cap_txt)[:120] or f"Video by {author}",
                                 "author": author,
                                 "duration": dur_str,
                                 "items": [{"type": "video", "url": clean_v}],
@@ -777,7 +838,7 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
             "https://www.instagram.com/graphql/query",
             data=gql_data,
             headers=gql_headers,
-            timeout=aiohttp.ClientTimeout(total=8),
+            timeout=aiohttp.ClientTimeout(total=7),
         ) as resp:
             if resp.status == 200:
                 res_json = await resp.json(content_type=None)
@@ -827,7 +888,7 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
     bot_hdrs = {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"}
     for f_url in fixers:
         try:
-            async with session.get(f_url, headers=bot_hdrs, timeout=aiohttp.ClientTimeout(total=7)) as resp:
+            async with session.get(f_url, headers=bot_hdrs, timeout=aiohttp.ClientTimeout(total=6)) as resp:
                 if resp.status == 200:
                     text_html = await resp.text()
                     v_match = re.search(
@@ -868,7 +929,7 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
         "Sec-Fetch-Mode": "navigate",
     }
     try:
-        async with session.get(target, headers=fb_headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        async with session.get(target, headers=fb_headers, timeout=aiohttp.ClientTimeout(total=9)) as resp:
             if resp.status == 200:
                 body = await resp.text()
                 patterns = (
@@ -882,8 +943,7 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
                 for idx, pat in enumerate(patterns):
                     m = re.search(pat, body)
                     if m:
-                        raw = m.group(1).replace("\\/", "/").encode("utf-8").decode("unicode_escape", errors="ignore")
-                        raw = html.unescape(raw)
+                        raw = _decode_json_str(m.group(1))
                         if raw.startswith("http"):
                             found_url = raw
                             q_lbl = "HD Video" if idx < 2 else "SD Video"
@@ -894,16 +954,38 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
                         r"<title[^>]*>([^<]+)</title>", body
                     )
                     title = html.unescape(title_m.group(1)).strip() if title_m else "Facebook Video"
-                    author = "Facebook Creator"
-                    owner_m = re.search(r'"ownerName"\s*:\s*"([^"]+)"', body) or re.search(
-                        r'"actors":\[\{"__typename":"User","name":"([^"]+)"', body
+
+                    author = ""
+                    author_patterns = (
+                        r'"owning_profile"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"',
+                        r'"video_owner"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"',
+                        r'"ownerName"\s*:\s*"([^"]+)"',
+                        r'"actors"\s*:\s*\[\s*\{[^}]*"name"\s*:\s*"([^"]+)"',
+                        r'"author_name"\s*:\s*"([^"]+)"',
+                        r'"short_name"\s*:\s*"([^"]+)"',
                     )
-                    if owner_m:
-                        author = html.unescape(owner_m.group(1).encode("utf-8").decode("unicode_escape", errors="ignore")).strip()
-                    elif " - " in title:
+                    for apat in author_patterns:
+                        am = re.search(apat, body)
+                        if am:
+                            cand = _decode_json_str(am.group(1)).strip()
+                            if cand and cand.lower() not in ("facebook", "reel", "watch"):
+                                author = cand
+                                break
+
+                    if not author and " | " in title:
+                        segs = [s.strip() for s in title.split(" | ") if s.strip()]
+                        if len(segs) >= 3 and segs[-1].lower() not in ("facebook", "reels"):
+                            author = segs[-1]
+                        elif len(segs) == 2 and not re.search(r"\bviews?\b", segs[1], re.I) and segs[1].lower() != "facebook":
+                            author = segs[1]
+                    elif not author and " - " in title:
                         parts = title.rsplit(" - ", 1)
-                        if parts[1].lower().replace("| facebook", "").strip():
-                            author = parts[1].replace("| Facebook", "").strip()
+                        tail = parts[1].replace("| Facebook", "").strip()
+                        if tail and tail.lower() != "facebook":
+                            author = tail
+
+                    clean_title = re.sub(r"^\d[\d.,KMB]*\s+views\s*[·•]\s*\d[\d.,KMB]*\s+reactions\s*\|\s*", "", title, flags=re.I).strip()
+                    clean_title = re.sub(r"\s*\|\s*Facebook\s*$", "", clean_title, flags=re.I).strip()
 
                     dur_str = "N/A"
                     dur_m = re.search(r'"playable_duration_in_ms"\s*:\s*(\d+)', body)
@@ -911,8 +993,8 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
                         dur_str = format_duration(int(dur_m.group(1)) / 1000.0)
 
                     return {
-                        "title": title[:120],
-                        "author": author[:60] or "Facebook Creator",
+                        "title": (clean_title or title)[:120],
+                        "author": (author or "Facebook Creator")[:60],
                         "duration": dur_str,
                         "quality": q_lbl,
                         "items": [{"type": "video", "url": found_url}],
@@ -931,56 +1013,64 @@ async def _fetch_youtube_invidious_api(session: aiohttp.ClientSession, url: str,
     if not vid_id:
         return None, "Invalid YouTube video ID"
 
-    errs = []
     headers = {"User-Agent": DEFAULT_UA}
-    for host in INVIDIOUS_HOSTS:
+
+    async def query_host(host: str):
+        netloc = urlparse(host).netloc
         try:
             api_url = f"{host}/api/v1/videos/{vid_id}"
-            async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    title = data.get("title") or "YouTube Video"
-                    author = data.get("author") or "YouTube Creator"
-                    dur = format_duration(data.get("lengthSeconds"))
+            async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                if resp.status != 200:
+                    return None, f"{netloc}: HTTP {resp.status}"
+                data = await resp.json(content_type=None)
+                title = data.get("title") or "YouTube Video"
+                author = data.get("author") or "YouTube Creator"
+                dur = format_duration(data.get("lengthSeconds"))
 
-                    if audio_only:
-                        af = data.get("adaptiveFormats") or []
-                        audio_streams = [
-                            s for s in af
-                            if str(s.get("type", "")).startswith("audio/") and s.get("url")
-                        ]
-                        if audio_streams:
-                            best_a = sorted(audio_streams, key=lambda x: int(x.get("bitrate") or 0), reverse=True)[0]
-                            return {
-                                "title": title,
-                                "author": author,
-                                "duration": dur,
-                                "items": [{"type": "audio", "url": best_a["url"]}],
-                            }, ""
-
-                    formats = data.get("formatStreams") or []
-                    if formats:
-                        mp4_streams = [
-                            s for s in formats
-                            if s.get("url") and "mp4" in str(s.get("type", "")).lower()
-                        ]
-                        target_list = mp4_streams if mp4_streams else formats
-                        best_v = sorted(
-                            target_list,
-                            key=lambda x: int(str(x.get("resolution", "0")).rstrip("p") or 0),
-                            reverse=True,
-                        )[0]
+                if audio_only:
+                    af = data.get("adaptiveFormats") or []
+                    audio_streams = [
+                        s for s in af
+                        if str(s.get("type", "")).startswith("audio/") and s.get("url")
+                    ]
+                    if audio_streams:
+                        best_a = sorted(audio_streams, key=lambda x: int(x.get("bitrate") or 0), reverse=True)[0]
                         return {
                             "title": title,
                             "author": author,
                             "duration": dur,
-                            "items": [{"type": "video", "url": best_v["url"]}],
+                            "items": [{"type": "audio", "url": best_a["url"]}],
                         }, ""
-                    errs.append(f"{urlparse(host).netloc}: no streams")
-                else:
-                    errs.append(f"{urlparse(host).netloc}: HTTP {resp.status}")
+
+                formats = data.get("formatStreams") or []
+                if formats:
+                    mp4_streams = [
+                        s for s in formats
+                        if s.get("url") and "mp4" in str(s.get("type", "")).lower()
+                    ]
+                    target_list = mp4_streams if mp4_streams else formats
+                    best_v = sorted(
+                        target_list,
+                        key=lambda x: int(str(x.get("resolution", "0")).rstrip("p") or 0),
+                        reverse=True,
+                    )[0]
+                    return {
+                        "title": title,
+                        "author": author,
+                        "duration": dur,
+                        "items": [{"type": "video", "url": best_v["url"]}],
+                    }, ""
+                return None, f"{netloc}: no streams"
         except Exception as exc:
-            errs.append(f"{urlparse(host).netloc}: {_clean_err(exc, 50)}")
+            return None, f"{netloc}: {_clean_err(exc, 45)}"
+
+    results = await asyncio.gather(*(query_host(h) for h in INVIDIOUS_HOSTS))
+    errs = []
+    for bundle, err in results:
+        if bundle:
+            return bundle, ""
+        if err:
+            errs.append(err)
     return None, " | ".join(errs)
 
 
@@ -1076,7 +1166,7 @@ def _format_diagnostic_error(
         if author:
             m_lines.append(f"├─ 👤 <b>Creator:</b> <code>{html.escape(author[:50])}</code>")
         if duration and duration != "N/A":
-            m_lines.append(f"└─ ⏱️ <b>Duration:</b> <code>{html.escape(duration)}</code>")
+            m_lines.append(f"└─ ⏱️ <b>Duration:</b> <a href=\"{html.escape(target_url, quote=True)}\">{html.escape(duration)}</a>")
         meta_block = "<blockquote>" + "\n".join(m_lines) + "</blockquote>\n"
 
     lines = []
@@ -1094,9 +1184,9 @@ def _format_diagnostic_error(
     hint = ""
     joined = " ".join(errors).lower()
     if ytdlp_ver < "2026":
-        hint = "\n<blockquote>💡 <b>Reason:</b> Server <code>yt-dlp</code> is outdated. Run <code>pip install -U yt-dlp[default] deno</code> &amp; restart.</blockquote>"
-    elif "sign in to confirm" in joined or "bot" in joined or "cookies" in joined or "login" in joined:
-        hint = f"\n<blockquote>💡 <b>Reason:</b> {p_name} blocked server IP / requires fresh cookies.</blockquote>"
+        hint = "\n<blockquote>💡 <b>Reason:</b> Server <code>yt-dlp</code> is outdated. Run <code>pip install -U -r requirements.txt</code> &amp; restart.</blockquote>"
+    elif "sign in to confirm" in joined or "bot" in joined or "cookies" in joined or "login" in joined or ("player response" in joined and ck_stat == "None"):
+        hint = f"\n<blockquote>💡 <b>Reason:</b> {p_name} blocked datacenter IP. Add fresh <code>YT_COOKIES</code> in server env (or <code>YT_PROXY</code> / <code>COBALT_API_URLS</code>).</blockquote>"
     elif "ffmpeg" in joined:
         hint = "\n<blockquote>💡 <b>Reason:</b> Server is missing <code>ffmpeg</code> to merge video &amp; audio.</blockquote>"
     elif "js runtime" in joined or "deno" in joined or js_stat == "Missing":
@@ -1352,7 +1442,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             video_download_url = multi_bundle["items"][0].get("url", "")
             fallback_direct_url = video_download_url
 
-        if not video_download_url:
+        if not video_download_url and platform != "youtube":
             await update_status(video_title[:45], "Extracting streams via yt-dlp engine...", 28, force=True)
             info, ytdlp_info_err = await asyncio.to_thread(_extract_ytdlp_info, target_url, audio_only)
             if info:
@@ -1360,15 +1450,15 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     info = info["entries"][0]
                 video_title = (info.get("title") or video_title).strip()
                 author_name = info.get("uploader") or info.get("channel") or author_name
-                duration_text = format_duration(info.get("duration")) if info.get("duration") else duration_text
+                if info.get("duration"):
+                    duration_text = format_duration(info.get("duration"))
                 picked_url, picked_q, picked_headers = _pick_direct_http_format(info, audio_only=audio_only)
                 fallback_direct_url = picked_url
-                if platform != "youtube":
-                    video_download_url = picked_url
-                    if picked_headers:
-                        stream_headers.update(picked_headers)
-                    elif info.get("http_headers"):
-                        stream_headers.update(info["http_headers"])
+                video_download_url = picked_url
+                if picked_headers:
+                    stream_headers.update(picked_headers)
+                elif info.get("http_headers"):
+                    stream_headers.update(info["http_headers"])
                 if picked_q:
                     quality_label = picked_q
 
@@ -1404,7 +1494,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 async with session.get(
                     video_download_url,
                     headers=stream_headers,
-                    timeout=aiohttp.ClientTimeout(total=60),
+                    timeout=aiohttp.ClientTimeout(total=50),
                 ) as video_resp:
                     if video_resp.status in (200, 206):
                         ctype = (video_resp.headers.get("Content-Type") or "").lower()
@@ -1445,7 +1535,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 media_bytes = None
 
         if media_bytes is None and not oversized:
-            await update_status(video_title[:45], "Downloading & merging via yt-dlp engine...", 62, force=True)
+            await update_status(video_title[:45], "Downloading & merging via yt-dlp engine...", 58, force=True)
             await send_chat_action(chat_id, chat_action_name)
             media_bytes, dl_info, dl_ext, dl_err = await asyncio.to_thread(_download_ytdlp_file, target_url, audio_only)
             if dl_ext:
@@ -1466,10 +1556,13 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if dl_err:
                 if "exceeds" in dl_err.lower():
                     oversized = True
-                error_trace.append(f"yt-dlp download: {dl_err}")
+                    m_sz = re.search(r"([0-9.]+)\s*MB", dl_err)
+                    if m_sz:
+                        known_mb = float(m_sz.group(1))
+                error_trace.append(f"yt-dlp: {dl_err}")
 
         if media_bytes is None and not oversized and platform == "youtube":
-            await update_status(video_title[:45], "Trying YouTube backup APIs...", 76, force=True)
+            await update_status(video_title[:45], "Trying YouTube backup APIs...", 78, force=True)
             yt_bk, c_err = await _fetch_cobalt_api(session, target_url, audio_only=audio_only)
             if not yt_bk and _get_cobalt_instances():
                 error_trace.append(f"Cobalt: {c_err}")
@@ -1482,12 +1575,13 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 bk_url = yt_bk["items"][0]["url"]
                 video_title = yt_bk.get("title") or video_title
                 author_name = yt_bk.get("author") or author_name
-                duration_text = yt_bk.get("duration") or duration_text
+                if duration_text == "N/A" and yt_bk.get("duration"):
+                    duration_text = yt_bk["duration"]
                 if not fallback_direct_url:
                     fallback_direct_url = bk_url
                 if await asyncio.to_thread(is_safe_public_url, bk_url):
                     try:
-                        async with session.get(bk_url, headers={"User-Agent": DEFAULT_UA}, timeout=aiohttp.ClientTimeout(total=45)) as br:
+                        async with session.get(bk_url, headers={"User-Agent": DEFAULT_UA}, timeout=aiohttp.ClientTimeout(total=40)) as br:
                             if br.status in (200, 206):
                                 clen = int(br.headers.get("Content-Length") or 0)
                                 if clen > config.MAX_UPLOAD_BYTES:
@@ -1505,12 +1599,18 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     except Exception as exc:
                         error_trace.append(f"YT backup stream: {_clean_err(exc, 80)}")
 
+        if media_bytes and duration_text == "N/A" and not audio_only:
+            probed_dur = await asyncio.to_thread(_probe_mp4_duration, media_bytes)
+            if probed_dur != "N/A":
+                duration_text = probed_dur
+
         def build_caption(size_label: str) -> str:
             head_icon = "🎵" if audio_only else "🎬"
+            dur_html = f'<a href="{html.escape(target_url, quote=True)}">{html.escape(duration_text)}</a>'
             return (
                 f"<blockquote>{head_icon} <b>{html.escape(video_title[:160])}</b></blockquote>\n"
                 f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(author_name)}</code>\n"
-                f"├─ ⏱️ <b>Duration:</b> <code>{duration_text}</code>\n"
+                f"├─ ⏱️ <b>Duration:</b> {dur_html}\n"
                 f"├─ 🎞️ <b>Quality:</b> <code>{html.escape(quality_label)}</code>\n"
                 f"├─ 📦 <b>Size:</b> <code>{size_label}</code>\n"
                 f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
