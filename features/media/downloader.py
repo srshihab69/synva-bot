@@ -64,6 +64,28 @@ DEFAULT_UA = (
 )
 
 
+class _YdlLogger:
+    def __init__(self):
+        self.warnings = []
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        cleaned = _clean_err(msg, 160)
+        if cleaned and cleaned not in self.warnings:
+            self.warnings.append(cleaned)
+
+    def error(self, msg):
+        cleaned = _clean_err(msg, 160)
+        if cleaned and cleaned not in self.errors:
+            self.errors.append(cleaned)
+
+
 def _get_ffmpeg_path() -> str:
     sys_ff = shutil.which("ffmpeg")
     if sys_ff:
@@ -198,11 +220,19 @@ def _extract_instagram_shortcode(url: str) -> str:
     return m.group(1) if m else ""
 
 
-def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None, url: str = "") -> dict:
+def _build_ydl_opts(
+    fmt: str,
+    flat: bool = False,
+    outtmpl: str = None,
+    url: str = "",
+    ydl_logger: _YdlLogger = None,
+    use_cookies: bool = True,
+    yt_clients: list = None,
+) -> dict:
     platform = _detect_platform(url) if url else "youtube"
     opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": ydl_logger is None,
         "noplaylist": True,
         "skip_download": outtmpl is None,
         "format": fmt,
@@ -213,8 +243,9 @@ def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None, url: str 
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
         "http_chunk_size": 1048576,
-        "http_headers": {"User-Agent": DEFAULT_UA},
     }
+    if ydl_logger is not None:
+        opts["logger"] = ydl_logger
     ffmpeg_path = _get_ffmpeg_path()
     if ffmpeg_path:
         opts["ffmpeg_location"] = ffmpeg_path
@@ -223,15 +254,18 @@ def _build_ydl_opts(fmt: str, flat: bool = False, outtmpl: str = None, url: str 
     if js_rt:
         opts["js_runtimes"] = js_rt
         opts["remote_components"] = ["ejs:github"]
+    if yt_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": yt_clients}}
 
     if outtmpl is not None:
         opts["outtmpl"] = outtmpl
     if flat:
         opts["extract_flat"] = True
 
-    cookie_file = _get_cookie_file(platform)
-    if cookie_file and os.path.exists(cookie_file):
-        opts["cookiefile"] = cookie_file
+    if use_cookies:
+        cookie_file = _get_cookie_file(platform)
+        if cookie_file and os.path.exists(cookie_file):
+            opts["cookiefile"] = cookie_file
     return opts
 
 
@@ -257,12 +291,28 @@ def _extract_ytdlp_info(url: str, audio_only: bool = False) -> tuple:
             "best[vcodec!=none][acodec!=none]/"
             "best"
         )
-    try:
-        with yt_dlp.YoutubeDL(_build_ydl_opts(fmt, url=url)) as ydl:
-            info = ydl.extract_info(url, download=False)
-            return info, ""
-    except Exception as exc:
-        return None, _clean_err(exc)
+
+    platform = _detect_platform(url)
+    strategies = [(True, None)]
+    if platform == "youtube":
+        strategies.append((False, ["android_vr", "tv_simply", "web"]))
+        strategies.append((False, ["web_embedded", "tv_downgraded"]))
+
+    last_err = ""
+    for use_ck, clients in strategies:
+        ydl_log = _YdlLogger()
+        try:
+            opts = _build_ydl_opts(fmt, url=url, ydl_logger=ydl_log, use_cookies=use_ck, yt_clients=clients)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if info:
+                    return info, ""
+        except Exception as exc:
+            err = _clean_err(exc)
+            if ydl_log.warnings:
+                err = f"{err} | Warn: {ydl_log.warnings[-1]}"
+            last_err = err
+    return None, last_err
 
 
 def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
@@ -291,42 +341,69 @@ def _download_ytdlp_file(url: str, audio_only: bool = False) -> tuple:
             "best[vcodec!=none][acodec!=none]"
         )
 
+    platform = _detect_platform(url)
+    strategies = [(True, None)]
+    if platform == "youtube":
+        strategies.append((False, ["android_vr", "tv_simply", "web"]))
+        strategies.append((False, ["web_embedded", "tv_downgraded"]))
+
     info = None
+    last_err = ""
     try:
-        opts = _build_ydl_opts(fmt, outtmpl=outtmpl, url=url)
-        if audio_only and has_ff:
-            opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ]
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        for use_ck, clients in strategies:
+            for leftover in glob.glob(f"/tmp/sv_{uid}.*"):
+                try:
+                    os.remove(leftover)
+                except Exception:
+                    pass
+            ydl_log = _YdlLogger()
+            try:
+                opts = _build_ydl_opts(
+                    fmt,
+                    outtmpl=outtmpl,
+                    url=url,
+                    ydl_logger=ydl_log,
+                    use_cookies=use_ck,
+                    yt_clients=clients,
+                )
+                if audio_only and has_ff:
+                    opts["postprocessors"] = [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": "192",
+                        }
+                    ]
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
 
-        files = [f for f in glob.glob(f"/tmp/sv_{uid}.*") if not f.endswith((".part", ".ytdl"))]
-        if not files:
-            return None, info, "", "yt-dlp finished but produced no output file"
+                files = [f for f in glob.glob(f"/tmp/sv_{uid}.*") if not f.endswith((".part", ".ytdl"))]
+                if not files:
+                    last_err = "yt-dlp finished without output file"
+                    continue
 
-        filepath = max(files, key=os.path.getsize)
-        fsize = os.path.getsize(filepath)
-        if fsize > config.MAX_UPLOAD_BYTES:
-            os.remove(filepath)
-            mb = fsize / (1024 * 1024)
-            return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
+                filepath = max(files, key=os.path.getsize)
+                fsize = os.path.getsize(filepath)
+                if fsize > config.MAX_UPLOAD_BYTES:
+                    os.remove(filepath)
+                    mb = fsize / (1024 * 1024)
+                    return None, info, "", f"File size {mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB limit"
 
-        ext = filepath.rsplit(".", 1)[-1].lower() if "." in filepath else ("mp3" if audio_only else "mp4")
-        with open(filepath, "rb") as f:
-            data = f.read()
-        return data, info, ext, ""
-    except Exception as exc:
-        err_msg = _clean_err(exc)
-        if not has_ff and "requested format is not available" in err_msg.lower():
-            err_msg += " (ffmpeg missing on server)"
-        if _detect_platform(url) == "youtube" and not _detect_js_runtime():
-            err_msg += " (JS runtime deno/node missing)"
-        return None, info, "", err_msg
+                ext = filepath.rsplit(".", 1)[-1].lower() if "." in filepath else ("mp3" if audio_only else "mp4")
+                with open(filepath, "rb") as f:
+                    data = f.read()
+                return data, info, ext, ""
+            except Exception as exc:
+                err_msg = _clean_err(exc)
+                if ydl_log.warnings:
+                    err_msg = f"{err_msg} | Warn: {ydl_log.warnings[-1]}"
+                last_err = err_msg
+
+        if not has_ff and "requested format is not available" in last_err.lower():
+            last_err += " (ffmpeg missing)"
+        if platform == "youtube" and not _detect_js_runtime():
+            last_err += " (deno/node JS runtime missing)"
+        return None, info, "", last_err
     finally:
         for leftover in glob.glob(f"/tmp/sv_{uid}.*"):
             try:
@@ -660,11 +737,18 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
                         clean_v = v_urls[0].replace("\\u0026", "&").replace("\\/", "/")
                         clean_v = html.unescape(clean_v)
                         if clean_v.startswith("http"):
-                            author_m = re.search(r'"username"\s*:\s*"([^"]+)"', body)
-                            author = author_m.group(1) if author_m else "Instagram Creator"
+                            author_m = re.search(r'"username"\s*:\s*"([^"]+)"', body) or re.search(
+                                r'class="UsernameText"[^>]*>([^<]+)<', body
+                            )
+                            author = html.unescape(author_m.group(1)).strip() if author_m else "Instagram Creator"
+                            cap_m = re.search(r'class="Caption"[^>]*>.*?<br\s*/?>(.*?)</div>', body, re.S)
+                            cap_txt = re.sub(r"<[^>]+>", "", cap_m.group(1)).strip() if cap_m else ""
+                            dur_m = re.search(r'"video_duration"\s*:\s*([0-9.]+)', body)
+                            dur_str = format_duration(float(dur_m.group(1))) if dur_m else "N/A"
                             return {
-                                "title": f"Instagram Reel ({shortcode})",
+                                "title": html.unescape(cap_txt)[:120] or f"Instagram Reel ({shortcode})",
                                 "author": author,
+                                "duration": dur_str,
                                 "items": [{"type": "video", "url": clean_v}],
                             }, ""
                     if "login" in str(resp.url).lower() or "Watch on Instagram" in body:
@@ -717,9 +801,11 @@ async def _fetch_instagram_direct_api(session: aiohttp.ClientSession, url: str, 
                         author = (media.get("owner") or {}).get("username") or "Instagram Creator"
                         cap_edges = (media.get("edge_media_to_caption") or {}).get("edges") or []
                         cap_text = cap_edges[0].get("node", {}).get("text", "") if cap_edges else "Instagram Post"
+                        dur_str = format_duration(media.get("video_duration"))
                         return {
                             "title": cap_text.strip()[:100] or "Instagram Media",
                             "author": author,
+                            "duration": dur_str,
                             "items": items,
                         }, ""
                 errs.append("IG GraphQL: Empty media (IP/login blocked)")
@@ -804,11 +890,30 @@ async def _fetch_facebook_direct_api(session: aiohttp.ClientSession, url: str) -
                             break
 
                 if found_url:
-                    title_m = re.search(r'<title[^>]*>([^<]+)</title>', body)
+                    title_m = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', body) or re.search(
+                        r"<title[^>]*>([^<]+)</title>", body
+                    )
                     title = html.unescape(title_m.group(1)).strip() if title_m else "Facebook Video"
+                    author = "Facebook Creator"
+                    owner_m = re.search(r'"ownerName"\s*:\s*"([^"]+)"', body) or re.search(
+                        r'"actors":\[\{"__typename":"User","name":"([^"]+)"', body
+                    )
+                    if owner_m:
+                        author = html.unescape(owner_m.group(1).encode("utf-8").decode("unicode_escape", errors="ignore")).strip()
+                    elif " - " in title:
+                        parts = title.rsplit(" - ", 1)
+                        if parts[1].lower().replace("| facebook", "").strip():
+                            author = parts[1].replace("| Facebook", "").strip()
+
+                    dur_str = "N/A"
+                    dur_m = re.search(r'"playable_duration_in_ms"\s*:\s*(\d+)', body)
+                    if dur_m:
+                        dur_str = format_duration(int(dur_m.group(1)) / 1000.0)
+
                     return {
                         "title": title[:120],
-                        "author": "Facebook Creator",
+                        "author": author[:60] or "Facebook Creator",
+                        "duration": dur_str,
                         "quality": q_lbl,
                         "items": [{"type": "video", "url": found_url}],
                     }, ""
@@ -900,10 +1005,13 @@ async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> tuple:
                         videos = media_obj.get("videos") or []
                         photos = media_obj.get("photos") or []
                         items = []
+                        dur_str = "N/A"
 
                         for v in videos:
                             if v.get("url"):
                                 items.append({"type": "video", "url": v["url"]})
+                                if dur_str == "N/A" and v.get("duration"):
+                                    dur_str = format_duration(v["duration"])
                         for p in photos:
                             if p.get("url"):
                                 items.append({"type": "photo", "url": p["url"]})
@@ -922,6 +1030,7 @@ async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> tuple:
                             return {
                                 "title": title.strip()[:100],
                                 "author": author,
+                                "duration": dur_str,
                                 "items": items,
                             }, ""
                         errs.append(f"{urlparse(ep).netloc}: No media in post")
@@ -934,7 +1043,14 @@ async def _fetch_twitter_api(session: aiohttp.ClientSession, url: str) -> tuple:
     return None, " | ".join(errs)
 
 
-def _format_diagnostic_error(platform: str, target_url: str, errors: list) -> str:
+def _format_diagnostic_error(
+    platform: str,
+    target_url: str,
+    errors: list,
+    title: str = "",
+    author: str = "",
+    duration: str = "",
+) -> str:
     label_map = {
         "tiktok": "TikTok",
         "instagram": "Instagram",
@@ -946,20 +1062,44 @@ def _format_diagnostic_error(platform: str, target_url: str, errors: list) -> st
         "generic": "Media",
     }
     p_name = label_map.get(platform, "Media")
+    ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+    ff_stat = "OK" if _has_ffmpeg() else "Missing"
+    js_rt = _detect_js_runtime()
+    js_stat = next(iter(js_rt.keys())) if js_rt else "Missing"
+    ck_stat = "Loaded" if _get_cookie_file(platform) else "None"
+
+    meta_block = ""
+    if title or author or (duration and duration != "N/A"):
+        m_lines = []
+        if title:
+            m_lines.append(f"├─ 📌 <b>Title:</b> <code>{html.escape(title[:80])}</code>")
+        if author:
+            m_lines.append(f"├─ 👤 <b>Creator:</b> <code>{html.escape(author[:50])}</code>")
+        if duration and duration != "N/A":
+            m_lines.append(f"└─ ⏱️ <b>Duration:</b> <code>{html.escape(duration)}</code>")
+        meta_block = "<blockquote>" + "\n".join(m_lines) + "</blockquote>\n"
+
     lines = []
     for idx, err in enumerate(errors[:6]):
         prefix = "└─" if idx == len(errors[:6]) - 1 else "├─"
-        lines.append(f"{prefix} <code>{html.escape(_clean_err(err, 160))}</code>")
+        lines.append(f"{prefix} <code>{html.escape(_clean_err(err, 170))}</code>")
     if not lines:
         lines.append("└─ <code>No downloadable stream returned by any engine.</code>")
 
+    env_line = (
+        f"<code>yt-dlp {html.escape(ytdlp_ver)} • FFmpeg: {ff_stat} • "
+        f"JS: {js_stat} • Cookies: {ck_stat}</code>"
+    )
+
     hint = ""
     joined = " ".join(errors).lower()
-    if "sign in to confirm" in joined or "bot" in joined or "cookies" in joined or "login" in joined:
-        hint = f"\n<blockquote>💡 <b>Reason:</b> {p_name} blocked datacenter IP / requires fresh cookies.</blockquote>"
+    if ytdlp_ver < "2026":
+        hint = "\n<blockquote>💡 <b>Reason:</b> Server <code>yt-dlp</code> is outdated. Run <code>pip install -U yt-dlp[default] deno</code> &amp; restart.</blockquote>"
+    elif "sign in to confirm" in joined or "bot" in joined or "cookies" in joined or "login" in joined:
+        hint = f"\n<blockquote>💡 <b>Reason:</b> {p_name} blocked server IP / requires fresh cookies.</blockquote>"
     elif "ffmpeg" in joined:
         hint = "\n<blockquote>💡 <b>Reason:</b> Server is missing <code>ffmpeg</code> to merge video &amp; audio.</blockquote>"
-    elif "js runtime" in joined or "deno" in joined:
+    elif "js runtime" in joined or "deno" in joined or js_stat == "Missing":
         hint = "\n<blockquote>💡 <b>Reason:</b> Server is missing <code>deno</code>/<code>node</code> for YouTube JS solver.</blockquote>"
     elif "exceeds" in joined or "limit" in joined:
         hint = f"\n<blockquote>💡 <b>Reason:</b> Video exceeds Telegram bot {config.MAX_UPLOAD_MB} MB upload limit.</blockquote>"
@@ -968,7 +1108,11 @@ def _format_diagnostic_error(platform: str, target_url: str, errors: list) -> st
 
     return (
         f"<blockquote>❌ <b>{p_name} Download Failed</b></blockquote>\n"
-        f"<blockquote>🔍 <b>Engine Diagnostics:</b>\n" + "\n".join(lines) + "</blockquote>"
+        + meta_block
+        + f"<blockquote>⚙️ <b>Env:</b> {env_line}\n"
+        + f"🔍 <b>Engine Diagnostics:</b>\n"
+        + "\n".join(lines)
+        + "</blockquote>"
         + hint
     )
 
@@ -1033,6 +1177,10 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
     error_trace = []
     platform = "generic"
     target_url = text.strip()
+    yt_meta = msg.get("_yt_meta") or {}
+    video_title = yt_meta.get("title") or "Social Media Video"
+    author_name = yt_meta.get("channel") or "Creator"
+    duration_text = yt_meta.get("duration") or "N/A"
 
     try:
         url_matches = re.findall(r"https?://[^\s]+", text)
@@ -1053,7 +1201,12 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         if platform == "tiktok" and "?" in target_url:
             target_url = target_url.split("?", 1)[0]
 
-        await update_status(f"{config.BOT_NAME} • Turbo Media Engine", f"Resolving {platform.title()} stream...", 12, force=True)
+        await update_status(
+            yt_meta.get("title", f"{config.BOT_NAME} • Turbo Media Engine")[:45],
+            f"Resolving {platform.title()} stream...",
+            12,
+            force=True,
+        )
         await send_chat_action(chat_id, chat_action_name)
 
         multi_bundle = None
@@ -1063,20 +1216,20 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if err:
                 error_trace.append(f"Primary API: {err}")
 
-        elif platform == "instagram":
-            multi_bundle, err = await _fetch_instagram_direct_api(session, target_url, audio_only=audio_only)
+        elif platform == "instagram" and not audio_only:
+            multi_bundle, err = await _fetch_instagram_direct_api(session, target_url, audio_only=False)
             if err:
                 error_trace.append(f"IG APIs: {err}")
 
-        elif platform == "twitter":
+        elif platform == "twitter" and not audio_only:
             multi_bundle, err = await _fetch_twitter_api(session, target_url)
             if err:
                 error_trace.append(f"X APIs: {err}")
-                multi_bundle, c_err = await _fetch_cobalt_api(session, target_url, audio_only=audio_only)
+                multi_bundle, c_err = await _fetch_cobalt_api(session, target_url, audio_only=False)
                 if c_err and _get_cobalt_instances():
                     error_trace.append(f"Cobalt: {c_err}")
 
-        elif platform == "facebook":
+        elif platform == "facebook" and not audio_only:
             multi_bundle, err = await _fetch_facebook_direct_api(session, target_url)
             if err:
                 error_trace.append(f"FB Direct: {err}")
@@ -1185,9 +1338,11 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 error_trace.append(f"Album fetch failed: {item_errs}")
 
         video_download_url = ""
-        video_title = (multi_bundle.get("title") or "Social Media Video") if multi_bundle else "Social Media Video"
-        author_name = (multi_bundle.get("author") or "Creator") if multi_bundle else "Creator"
-        duration_text = (multi_bundle.get("duration") or "N/A") if multi_bundle else "N/A"
+        fallback_direct_url = ""
+        if multi_bundle:
+            video_title = multi_bundle.get("title") or video_title
+            author_name = multi_bundle.get("author") or author_name
+            duration_text = multi_bundle.get("duration") or duration_text
         quality_label = "MP3 Audio" if audio_only else ((multi_bundle.get("quality") or "HD Video") if multi_bundle else "HD Video")
         music_url = multi_bundle.get("music", "") if multi_bundle else ""
         extra_qualities = []
@@ -1195,6 +1350,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
         if multi_bundle and multi_bundle.get("items"):
             video_download_url = multi_bundle["items"][0].get("url", "")
+            fallback_direct_url = video_download_url
 
         if not video_download_url:
             await update_status(video_title[:45], "Extracting streams via yt-dlp engine...", 28, force=True)
@@ -1204,16 +1360,17 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                     info = info["entries"][0]
                 video_title = (info.get("title") or video_title).strip()
                 author_name = info.get("uploader") or info.get("channel") or author_name
-                duration_text = format_duration(info.get("duration"))
+                duration_text = format_duration(info.get("duration")) if info.get("duration") else duration_text
+                picked_url, picked_q, picked_headers = _pick_direct_http_format(info, audio_only=audio_only)
+                fallback_direct_url = picked_url
                 if platform != "youtube":
-                    picked_url, picked_q, picked_headers = _pick_direct_http_format(info, audio_only=audio_only)
                     video_download_url = picked_url
-                    if picked_q:
-                        quality_label = picked_q
                     if picked_headers:
                         stream_headers.update(picked_headers)
                     elif info.get("http_headers"):
                         stream_headers.update(info["http_headers"])
+                if picked_q:
+                    quality_label = picked_q
 
                 for f in info.get("formats") or []:
                     u = f.get("url") or ""
@@ -1296,13 +1453,19 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if dl_info:
                 video_title = (dl_info.get("title") or video_title).strip()
                 author_name = dl_info.get("uploader") or dl_info.get("channel") or author_name
-                if duration_text == "N/A":
+                if duration_text == "N/A" and dl_info.get("duration"):
                     duration_text = format_duration(dl_info.get("duration"))
+                if not fallback_direct_url:
+                    fb_u, _, _ = _pick_direct_http_format(dl_info, audio_only=audio_only)
+                    if fb_u:
+                        fallback_direct_url = fb_u
                 fsize = dl_info.get("filesize") or dl_info.get("filesize_approx") or 0
                 if media_bytes is None and fsize > config.MAX_UPLOAD_BYTES:
                     oversized = True
                     known_mb = fsize / (1024 * 1024)
             if dl_err:
+                if "exceeds" in dl_err.lower():
+                    oversized = True
                 error_trace.append(f"yt-dlp download: {dl_err}")
 
         if media_bytes is None and not oversized and platform == "youtube":
@@ -1320,6 +1483,8 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 video_title = yt_bk.get("title") or video_title
                 author_name = yt_bk.get("author") or author_name
                 duration_text = yt_bk.get("duration") or duration_text
+                if not fallback_direct_url:
+                    fallback_direct_url = bk_url
                 if await asyncio.to_thread(is_safe_public_url, bk_url):
                     try:
                         async with session.get(bk_url, headers={"User-Agent": DEFAULT_UA}, timeout=aiohttp.ClientTimeout(total=45)) as br:
@@ -1335,7 +1500,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                                         known_mb = len(raw_b) / (1024 * 1024)
                                     else:
                                         media_bytes = raw_b
-                                        video_download_url = bk_url
                             else:
                                 error_trace.append(f"YT backup stream HTTP {br.status}")
                     except Exception as exc:
@@ -1352,14 +1516,15 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
             )
 
-        if oversized and video_download_url:
+        direct_btn_url = video_download_url or fallback_direct_url
+        if oversized and direct_btn_url:
             if status_msg_id:
                 await delete_message(chat_id, status_msg_id)
             size_label = f"{known_mb:.1f} MB" if known_mb else f">{config.MAX_UPLOAD_MB} MB"
-            buttons = [[{"text": f"📥 {quality_label} ({size_label})", "url": video_download_url, "style": "success"}]]
+            buttons = [[{"text": f"📥 {quality_label} ({size_label})", "url": direct_btn_url, "style": "success"}]]
             seen_h = set()
             for h, u in sorted(extra_qualities, key=lambda x: x[0], reverse=True):
-                if h not in seen_h and u != video_download_url and len(buttons) < 4:
+                if h not in seen_h and u != direct_btn_url and len(buttons) < 4:
                     seen_h.add(h)
                     buttons.append([{"text": f"📥 Download {h}p", "url": u, "style": "primary"}])
             if music_url and not audio_only:
@@ -1383,7 +1548,14 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 error_trace.append(f"File size {known_mb:.1f} MB exceeds {config.MAX_UPLOAD_MB} MB Telegram limit")
             await send_message(
                 chat_id,
-                _format_diagnostic_error(platform, target_url, error_trace),
+                _format_diagnostic_error(
+                    platform,
+                    target_url,
+                    error_trace,
+                    title=video_title if video_title != "Social Media Video" else "",
+                    author=author_name if author_name != "Creator" else "",
+                    duration=duration_text,
+                ),
                 parse_mode="HTML",
                 reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
@@ -1421,7 +1593,14 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             error_trace.append(f"Telegram upload failed: {_clean_err((tg_res or {}).get('description', 'API error'))}")
             await send_message(
                 chat_id,
-                _format_diagnostic_error(platform, target_url, error_trace),
+                _format_diagnostic_error(
+                    platform,
+                    target_url,
+                    error_trace,
+                    title=video_title if video_title != "Social Media Video" else "",
+                    author=author_name if author_name != "Creator" else "",
+                    duration=duration_text,
+                ),
                 parse_mode="HTML",
                 reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
@@ -1439,7 +1618,14 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
         error_trace.append(f"Unhandled exception: {_clean_err(exc)}")
         await send_message(
             chat_id,
-            _format_diagnostic_error(platform, target_url, error_trace),
+            _format_diagnostic_error(
+                platform,
+                target_url,
+                error_trace,
+                title=video_title if video_title != "Social Media Video" else "",
+                author=author_name if author_name != "Creator" else "",
+                duration=duration_text,
+            ),
             parse_mode="HTML",
             reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
             reply_to_message_id=msg_id,
@@ -1602,7 +1788,7 @@ async def handle_yt_callback(cq: dict, chat_id: int, msg_id: int, user: dict, da
             return True
         picked = results[idx]
         await answer_callback_query(cq["id"], "⏳ Starting download...", show_alert=False)
-        fake_msg = {"message_id": msg_id, "from": user}
+        fake_msg = {"message_id": msg_id, "from": user, "_yt_meta": picked}
         await handle_video_download(chat_id, fake_msg, picked["url"], audio_only=(mode == "mp3"))
         return True
 
