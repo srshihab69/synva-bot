@@ -13,6 +13,7 @@ from core import config, database, mode_manager
 from core.telegram_api import (
     answer_callback_query,
     download_tg_file_bytes,
+    edit_message_reply_markup,
     edit_message_text,
     get_session,
     send_chat_action,
@@ -173,6 +174,29 @@ def _mode_badge(mode: str) -> tuple[str, str]:
     if mode == "boyfriend":
         return ("💙", "Boyfriend Mode")
     return ("🤖", "Assistant Mode")
+
+
+async def _hide_buttons(chat_id: int, message_id: int):
+    if not message_id:
+        return
+    try:
+        await edit_message_reply_markup(chat_id, message_id, {"inline_keyboard": []})
+    except Exception:
+        pass
+
+
+def _ai_three_buttons() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🗂️ Prompts", "callback_data": "ais_ai_prompts", "style": "primary"},
+                {"text": "🧹 Clear", "callback_data": "ais_ai_clear_ask", "style": "primary"},
+            ],
+            [
+                {"text": "❌ Exit AI", "callback_data": "ais_ai_exit", "style": "danger"},
+            ],
+        ]
+    }
 
 
 def _estimate_reg_date(uid) -> str:
@@ -366,7 +390,6 @@ def _normalize_thread(t: dict, is_private: bool, romantic_seen: bool = False) ->
             "custom_title": bool(t.get("custom_title", False)),
             "mode": mode,
             "mode_locked": bool(t.get("mode_locked", mode != "assistant")) if (is_private and mode in ROMANTIC_MODES) else False,
-            "header_msg_id": t.get("header_msg_id"),
             "messages": cleaned_msgs,
             "updated_at": int(t.get("updated_at") or time.time()),
         },
@@ -709,70 +732,6 @@ async def ask_synva_ai(
     return ""
 
 
-def _header_buttons() -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "✏️ Rename", "callback_data": "ais_ai_rename", "style": "primary"},
-                {"text": "🗂️ Prompts", "callback_data": "ais_ai_prompts", "style": "primary"},
-            ],
-            [
-                {"text": "🧹 Clear", "callback_data": "ais_ai_clear_ask", "style": "primary"},
-                {"text": "❌ Exit AI", "callback_data": "ais_ai_exit", "style": "danger"},
-            ],
-        ]
-    }
-
-
-def _render_header_html(
-    sess: dict,
-    threads_count: int,
-    prefs: dict | None = None,
-    quota: dict | None = None,
-    is_private: bool = True,
-) -> str:
-    icon, mode_label = _mode_badge(sess.get("mode", "assistant"))
-    title = html.escape(_sanitize_title(sess.get("title") or "New Chat"))
-    turns = len(sess.get("history") or []) // 2
-    lines = [
-        f"┌─ 📝 Prompt: <code>{title}</code>",
-        f"├─ 💬 Turns: <code>{turns}</code> | 🗂️ Saved: <code>{threads_count}/{MAX_SAVED_THREADS}</code>",
-    ]
-    if is_private and prefs and prefs.get("nickname"):
-        lines.append(f"├─ 🏷️ Calling You: <code>{html.escape(prefs['nickname'])}</code>")
-    if quota and not quota.get("is_admin"):
-        lines.append(f"├─ 📊 Daily Limit: <code>{quota['ai_used']}/{quota['ai_limit']}</code>")
-    lines.append("└─ 💡 Send text, voice, photo, or code below.")
-    body = "\n".join(lines)
-    return f"<blockquote>{icon} <b>{config.AI_NAME} • {mode_label}</b></blockquote>\n<blockquote>{body}</blockquote>"
-
-
-async def _refresh_header_box(chat_id: int, user_id: int, sess: dict, threads_count: int):
-    header_id = sess.get("header_msg_id")
-    if not header_id:
-        return
-    is_private = _is_private_chat(chat_id, user_id)
-    prefs, quota = await asyncio.gather(
-        _load_user_prefs(user_id),
-        limit.get_usage(user_id),
-    )
-    text_html = _render_header_html(sess, threads_count, prefs=prefs, quota=quota, is_private=is_private)
-    if text_html == sess.get("_last_header_html"):
-        return
-    try:
-        res = await edit_message_text(
-            chat_id,
-            header_id,
-            text_html,
-            parse_mode="HTML",
-            reply_markup=_header_buttons(),
-        )
-        if res and res.get("ok"):
-            sess["_last_header_html"] = text_html
-    except Exception:
-        pass
-
-
 async def _upsert_active_thread(chat_id: int, user_id: int, sess: dict, threads: list) -> list:
     existing_idx = next((i for i, t in enumerate(threads) if t["id"] == sess["thread_id"]), -1)
     if existing_idx >= 0:
@@ -781,7 +740,6 @@ async def _upsert_active_thread(chat_id: int, user_id: int, sess: dict, threads:
         thread_obj["custom_title"] = bool(sess.get("custom_title", thread_obj.get("custom_title", False)))
         thread_obj["mode"] = sess.get("mode", "assistant")
         thread_obj["mode_locked"] = bool(sess.get("mode_locked", False))
-        thread_obj["header_msg_id"] = sess.get("header_msg_id")
         thread_obj["messages"] = list(sess.get("history") or [])
         thread_obj["updated_at"] = int(time.time())
     else:
@@ -791,26 +749,12 @@ async def _upsert_active_thread(chat_id: int, user_id: int, sess: dict, threads:
             "custom_title": bool(sess.get("custom_title", False)),
             "mode": sess.get("mode", "assistant"),
             "mode_locked": bool(sess.get("mode_locked", False)),
-            "header_msg_id": sess.get("header_msg_id"),
             "messages": list(sess.get("history") or []),
             "updated_at": int(time.time()),
         }
     threads.insert(0, thread_obj)
     await _save_chat_threads(chat_id, user_id, threads)
     return threads
-
-
-async def _apply_rename(chat_id: int, user_id: int, sess: dict, new_title: str) -> str:
-    clean_title = _sanitize_title(new_title, fallback="")
-    if not clean_title:
-        return ""
-    sess["title"] = clean_title
-    sess["custom_title"] = True
-    sess["awaiting_rename"] = False
-    threads = await _load_chat_threads(chat_id, user_id)
-    threads = await _upsert_active_thread(chat_id, user_id, sess, threads)
-    await _refresh_header_box(chat_id, user_id, sess, len(threads))
-    return clean_title
 
 
 def _is_readable_text_doc(doc: dict) -> bool:
@@ -935,7 +879,7 @@ async def handle_quick_ai_action(chat_id: int, msg_id: int, user_id: int, payloa
         await send_message(chat_id, final_html, parse_mode="HTML", reply_markup=kb, reply_to_message_id=msg_id)
 
 
-async def _init_session(chat_id: int, msg_id: int, user_id: int, mode: str = "assistant") -> dict:
+async def _init_session(chat_id: int, msg_id: int, user_id: int, mode: str = "assistant", send_banner: bool = True) -> dict:
     await mode_manager.clear_all_modes(chat_id, user_id)
     is_private = _is_private_chat(chat_id, user_id)
     safe_mode = mode if (is_private and mode in ALLOWED_MODES) else "assistant"
@@ -955,29 +899,40 @@ async def _init_session(chat_id: int, msg_id: int, user_id: int, mode: str = "as
         "mode": safe_mode,
         "mode_locked": safe_mode in ROMANTIC_MODES,
         "history": [],
-        "header_msg_id": None,
-        "awaiting_rename": False,
-        "_last_header_html": "",
+        "last_btn_msg_id": None,
     }
     ai_sessions[(int(chat_id), int(user_id))] = sess
 
-    header_html = _render_header_html(sess, len(threads), prefs=prefs, quota=u, is_private=is_private)
-    res = await send_message(
-        chat_id,
-        header_html,
-        parse_mode="HTML",
-        reply_markup=_header_buttons(),
-        reply_to_message_id=msg_id,
-    )
-    if res and res.get("ok"):
-        sess["header_msg_id"] = res["result"]["message_id"]
-        sess["_last_header_html"] = header_html
+    if send_banner:
+        icon, mode_label = _mode_badge(safe_mode)
+        quota_line = ""
+        if not u["is_admin"]:
+            quota_line = f"\n├─ 📊 Daily Limit: <code>{u['ai_used']}/{u['ai_limit']}</code>"
+        nick_line = ""
+        if is_private and prefs.get("nickname"):
+            nick_line = f"\n├─ 🏷️ Calling You: <code>{html.escape(prefs['nickname'])}</code>"
+
+        res = await send_message(
+            chat_id,
+            (
+                f"<blockquote>{icon} <b>{config.AI_NAME} • {mode_label}</b></blockquote>\n"
+                f"<blockquote>┌─ ⚡ Status: <code>Ready &amp; Listening</code>\n"
+                f"├─ 📝 Prompt: <code>New Chat</code> (use <code>/rename title</code>)\n"
+                f"├─ 🗂️ Saved Prompts: <code>{len(threads)}/{MAX_SAVED_THREADS}</code>{nick_line}{quota_line}\n"
+                f"└─ 💡 Send text, voice, photo, or code file here!</blockquote>"
+            ),
+            parse_mode="HTML",
+            reply_markup=_ai_three_buttons(),
+            reply_to_message_id=msg_id,
+        )
+        if res and res.get("ok"):
+            sess["last_btn_msg_id"] = res["result"]["message_id"]
     return sess
 
 
 async def start_ai_chat(chat_id: int, msg_id: int, user_id: int):
     async with _get_lock(chat_id, user_id):
-        await _init_session(chat_id, msg_id, user_id, mode="assistant")
+        await _init_session(chat_id, msg_id, user_id, mode="assistant", send_banner=True)
 
 
 async def _activate_romantic_mode(chat_id: int, msg_id: int, user_id: int, target_mode: str) -> bool:
@@ -1012,44 +967,60 @@ async def _activate_romantic_mode(chat_id: int, msg_id: int, user_id: int, targe
                     f"It cannot be activated in any other chat thread.</blockquote>"
                 ),
                 parse_mode="HTML",
+                reply_markup=_ai_three_buttons() if sess else None,
                 reply_to_message_id=msg_id,
             )
             return True
 
     if sess is None:
-        sess = await _init_session(chat_id, msg_id, user_id, mode=target_mode)
+        sess = await _init_session(chat_id, msg_id, user_id, mode=target_mode, send_banner=False)
         threads = await _upsert_active_thread(chat_id, user_id, sess, threads)
         icon, label = _mode_badge(target_mode)
-        await send_message(
+        res = await send_message(
             chat_id,
             f"<blockquote>{icon} <b>{label}</b> activated for this chat only. Every new chat will still start in Assistant Mode.</blockquote>",
             parse_mode="HTML",
+            reply_markup=_ai_three_buttons(),
             reply_to_message_id=msg_id,
         )
+        if res and res.get("ok"):
+            sess["last_btn_msg_id"] = res["result"]["message_id"]
         return True
 
     if sess.get("mode_locked"):
         icon, label = _mode_badge(sess.get("mode", "assistant"))
-        await send_message(
+        old_btn_id = sess.get("last_btn_msg_id")
+        if old_btn_id:
+            await _hide_buttons(chat_id, old_btn_id)
+        res = await send_message(
             chat_id,
             f"<blockquote>{icon} <b>{label}</b> is already locked for this chat thread. Start a new chat for fresh Assistant Mode.</blockquote>",
             parse_mode="HTML",
+            reply_markup=_ai_three_buttons(),
             reply_to_message_id=msg_id,
         )
+        if res and res.get("ok"):
+            sess["last_btn_msg_id"] = res["result"]["message_id"]
         return True
 
     sess["mode"] = target_mode
     sess["mode_locked"] = True
-    threads = await _upsert_active_thread(chat_id, user_id, sess, threads)
-    await _refresh_header_box(chat_id, user_id, sess, len(threads))
+    await _upsert_active_thread(chat_id, user_id, sess, threads)
+
+    old_btn_id = sess.get("last_btn_msg_id")
+    if old_btn_id:
+        await _hide_buttons(chat_id, old_btn_id)
 
     icon, label = _mode_badge(target_mode)
-    await send_message(
+    res = await send_message(
         chat_id,
         f"<blockquote>{icon} <b>{label}</b> is now active for this chat only.</blockquote>",
         parse_mode="HTML",
+        reply_markup=_ai_three_buttons(),
         reply_to_message_id=msg_id,
     )
+    if res and res.get("ok"):
+        sess["last_btn_msg_id"] = res["result"]["message_id"]
     return True
 
 
@@ -1069,20 +1040,27 @@ async def handle_mode_command(chat_id: int, msg: dict, user_id: int, command: st
         sess = ai_sessions.get(key)
         await _clear_followup_record(chat_id, user_id)
         if not sess:
-            await _init_session(chat_id, msg_id, user_id, mode="assistant")
+            await _init_session(chat_id, msg_id, user_id, mode="assistant", send_banner=True)
             return True
 
         sess["mode"] = "assistant"
         sess["mode_locked"] = False
         threads = await _load_chat_threads(chat_id, user_id)
-        threads = await _upsert_active_thread(chat_id, user_id, sess, threads)
-        await _refresh_header_box(chat_id, user_id, sess, len(threads))
-        await send_message(
+        await _upsert_active_thread(chat_id, user_id, sess, threads)
+
+        old_btn_id = sess.get("last_btn_msg_id")
+        if old_btn_id:
+            await _hide_buttons(chat_id, old_btn_id)
+
+        res = await send_message(
             chat_id,
             "<blockquote>🤖 Switched back to <b>Assistant Mode</b> for this chat.</blockquote>",
             parse_mode="HTML",
+            reply_markup=_ai_three_buttons(),
             reply_to_message_id=msg_id,
         )
+        if res and res.get("ok"):
+            sess["last_btn_msg_id"] = res["result"]["message_id"]
         return True
 
 
@@ -1093,21 +1071,40 @@ async def handle_rename_command(chat_id: int, msg: dict, user_id: int, new_title
         sess = ai_sessions.get(key)
         if not sess:
             return False
-        updated = await _apply_rename(chat_id, user_id, sess, new_title)
-        if not updated:
-            await send_message(
+
+        clean_title = _sanitize_title(new_title, fallback="")
+        old_btn_id = sess.get("last_btn_msg_id")
+        if not clean_title:
+            if old_btn_id:
+                await _hide_buttons(chat_id, old_btn_id)
+            res = await send_message(
                 chat_id,
                 "<blockquote>⚠️ Usage: <code>/rename My Chat Title</code></blockquote>",
                 parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
                 reply_to_message_id=msg_id,
             )
+            if res and res.get("ok"):
+                sess["last_btn_msg_id"] = res["result"]["message_id"]
             return True
-        await send_message(
+
+        sess["title"] = clean_title
+        sess["custom_title"] = True
+        threads = await _load_chat_threads(chat_id, user_id)
+        await _upsert_active_thread(chat_id, user_id, sess, threads)
+
+        if old_btn_id:
+            await _hide_buttons(chat_id, old_btn_id)
+
+        res = await send_message(
             chat_id,
-            f"<blockquote>✏️ Prompt renamed to <code>{html.escape(updated)}</code></blockquote>",
+            f"<blockquote>✏️ Prompt renamed to <code>{html.escape(clean_title)}</code></blockquote>",
             parse_mode="HTML",
+            reply_markup=_ai_three_buttons(),
             reply_to_message_id=msg_id,
         )
+        if res and res.get("ok"):
+            sess["last_btn_msg_id"] = res["result"]["message_id"]
         return True
 
 
@@ -1159,45 +1156,46 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
         if data == "ais_ai_exit":
             sess = ai_sessions.pop(key, None)
             await answer_callback_query(cq["id"], "👋 Exited AI ChatBox", show_alert=False)
+            await _hide_buttons(chat_id, msg_id)
             if sess:
+                if sess.get("last_btn_msg_id") and sess["last_btn_msg_id"] != msg_id:
+                    await _hide_buttons(chat_id, sess["last_btn_msg_id"])
                 await _record_followup_activity(chat_id, user_id, sess, exited=True)
-                target_id = sess.get("header_msg_id") or msg_id
-                await edit_message_text(
-                    chat_id,
-                    target_id,
-                    (
-                        f"<blockquote>👋 <b>{config.AI_NAME} • Session Paused</b></blockquote>\n"
-                        f"<blockquote>Prompt: <code>{html.escape(sess.get('title') or 'New Chat')}</code>\n"
-                        f"Send <code>/ai</code> anytime to start a fresh Assistant chat!</blockquote>"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup={"inline_keyboard": []},
-                )
-            return True
-
-        if data == "ais_ai_rename":
-            sess = ai_sessions.get(key)
-            if not sess:
-                await answer_callback_query(cq["id"], "⚠️ Session expired. Send /ai.", show_alert=True)
-                return True
-            sess["awaiting_rename"] = True
-            sess["header_msg_id"] = sess.get("header_msg_id") or msg_id
-            await answer_callback_query(cq["id"], "✏️ Send new prompt title", show_alert=False)
-            await edit_message_text(
+            await send_message(
                 chat_id,
-                sess["header_msg_id"],
-                (
-                    f"<blockquote>✏️ <b>Rename Active Prompt</b></blockquote>\n"
-                    f"<blockquote>Current: <code>{html.escape(sess.get('title') or 'New Chat')}</code>\n"
-                    f"✍️ Type and send your new title below (max 60 chars).</blockquote>"
-                ),
+                f"<blockquote>👋 <b>Exited {config.AI_NAME} ChatBox.</b>\nSend <code>/ai</code> anytime to chat again!</blockquote>",
                 parse_mode="HTML",
-                reply_markup={"inline_keyboard": [[{"text": "🔙 Cancel", "callback_data": "ais_ai_back_panel", "style": "danger"}]]},
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
             )
             return True
 
         if data == "ais_ai_prompts":
             threads = await _load_chat_threads(chat_id, user_id)
+            await answer_callback_query(cq["id"], "", show_alert=False)
+            await _hide_buttons(chat_id, msg_id)
+
+            rows = []
+            for idx, t in enumerate(threads):
+                m_icon, _ = _mode_badge(t.get("mode", "assistant"))
+                rows.append([{"text": f"{m_icon} {idx + 1}. {t['title'][:26]}", "callback_data": f"ais_ai_open:{idx}", "style": "primary"}])
+            rows.append([{"text": "➕ New Prompt (Assistant)", "callback_data": "ais_ai_new", "style": "success"}])
+            rows.append([{"text": "🔙 Back", "callback_data": "ais_ai_back_panel", "style": "danger"}])
+
+            if threads:
+                lines = [
+                    f"<b>{i + 1}.</b> {_mode_badge(t.get('mode', 'assistant'))[0]} <code>{html.escape(t['title'][:45])}</code> ({len(t.get('messages', [])) // 2} turns)"
+                    for i, t in enumerate(threads)
+                ]
+                body = "\n".join(lines)
+            else:
+                body = "<i>No saved prompts yet. Start chatting to save up to 3 prompts!</i>"
+
+            res = await send_message(
+                chat_id,
+                f"<blockquote>🗂️ <b>Saved Prompts (Last {MAX_SAVED_THREADS})</b></blockquote>\n<blockquote>{body}</blockquote>\n<blockquote>👇 Tap any prompt to resume, or use <code>/rename title</code> to rename:</blockquote>",
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": rows},
+            )
             sess = ai_sessions.setdefault(
                 key,
                 {
@@ -1209,42 +1207,14 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     "mode": "assistant",
                     "mode_locked": False,
                     "history": [],
-                    "header_msg_id": msg_id,
-                    "awaiting_rename": False,
-                    "_last_header_html": "",
+                    "last_btn_msg_id": None,
                 },
             )
-            sess["awaiting_rename"] = False
-            sess["header_msg_id"] = sess.get("header_msg_id") or msg_id
-            await answer_callback_query(cq["id"], "", show_alert=False)
-
-            rows = []
-            for idx, t in enumerate(threads):
-                m_icon, _ = _mode_badge(t.get("mode", "assistant"))
-                rows.append([{"text": f"{m_icon} {idx + 1}. {t['title'][:26]}", "callback_data": f"ais_ai_open:{idx}", "style": "primary"}])
-            rows.append([{"text": "➕ New Chat (Assistant)", "callback_data": "ais_ai_new", "style": "success"}])
-            rows.append([{"text": "🔙 Back", "callback_data": "ais_ai_back_panel", "style": "danger"}])
-
-            if threads:
-                lines = [
-                    f"<b>{i + 1}.</b> {_mode_badge(t.get('mode', 'assistant'))[0]} <code>{html.escape(t['title'][:45])}</code> ({len(t.get('messages', [])) // 2} turns)"
-                    for i, t in enumerate(threads)
-                ]
-                body = "\n".join(lines)
-            else:
-                body = "<i>No saved prompts in this chat yet.</i>"
-
-            await edit_message_text(
-                chat_id,
-                sess["header_msg_id"],
-                f"<blockquote>🗂️ <b>Saved Prompts (Last {MAX_SAVED_THREADS})</b></blockquote>\n<blockquote>{body}</blockquote>",
-                parse_mode="HTML",
-                reply_markup={"inline_keyboard": rows},
-            )
+            if res and res.get("ok"):
+                sess["last_btn_msg_id"] = res["result"]["message_id"]
             return True
 
         if data == "ais_ai_new":
-            threads = await _load_chat_threads(chat_id, user_id)
             sess = ai_sessions.setdefault(key, {"chat_id": int(chat_id), "user_id": int(user_id)})
             sess.update(
                 {
@@ -1254,13 +1224,17 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     "mode": "assistant",
                     "mode_locked": False,
                     "history": [],
-                    "header_msg_id": sess.get("header_msg_id") or msg_id,
-                    "awaiting_rename": False,
-                    "_last_header_html": "",
+                    "last_btn_msg_id": msg_id,
                 }
             )
-            await answer_callback_query(cq["id"], "✨ New Assistant chat started", show_alert=False)
-            await _refresh_header_box(chat_id, user_id, sess, len(threads))
+            await answer_callback_query(cq["id"], "✨ New Assistant prompt started", show_alert=False)
+            await edit_message_text(
+                chat_id,
+                msg_id,
+                f"<blockquote>🤖 <b>{config.AI_NAME} • New Assistant Chat Ready</b></blockquote>\n<blockquote>Send text, voice, photo, or code file right here!\nUse <code>/rename title</code> anytime to name this prompt.</blockquote>",
+                parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
+            )
             return True
 
         if data.startswith("ais_ai_open:"):
@@ -1281,13 +1255,30 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     "mode": mode,
                     "mode_locked": bool(picked.get("mode_locked", mode in ROMANTIC_MODES)) if (is_private and mode in ROMANTIC_MODES) else False,
                     "history": list(picked.get("messages", [])),
-                    "header_msg_id": sess.get("header_msg_id") or msg_id,
-                    "awaiting_rename": False,
-                    "_last_header_html": "",
+                    "last_btn_msg_id": msg_id,
                 }
             )
+
+            preview_lines = []
+            for m in picked.get("messages", [])[-4:]:
+                who = "👤 You" if m.get("role") == "user" else f"🤖 {config.AI_NAME}"
+                snippet = html.escape(str(m.get("content") or "")[:120]).replace("\n", " ")
+                preview_lines.append(f"<b>{who}:</b> {snippet}")
+            preview_txt = "\n".join(preview_lines) or "<i>Empty thread</i>"
+
+            icon, mode_label = _mode_badge(mode)
             await answer_callback_query(cq["id"], "✅ Prompt loaded!", show_alert=False)
-            await _refresh_header_box(chat_id, user_id, sess, len(threads))
+            await edit_message_text(
+                chat_id,
+                msg_id,
+                (
+                    f"<blockquote>{icon} <b>Resumed ({mode_label}): {html.escape(picked['title'][:40])}</b></blockquote>\n"
+                    f"<blockquote>{preview_txt}</blockquote>\n"
+                    f"<blockquote>✍️ Continue chatting below or use <code>/rename title</code>!</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
+            )
             return True
 
         if data == "ais_ai_back_panel":
@@ -1303,26 +1294,32 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     "mode": "assistant",
                     "mode_locked": False,
                     "history": [],
-                    "header_msg_id": msg_id,
-                    "awaiting_rename": False,
-                    "_last_header_html": "",
+                    "last_btn_msg_id": msg_id,
                 },
             )
-            sess["awaiting_rename"] = False
-            sess["header_msg_id"] = sess.get("header_msg_id") or msg_id
-            sess["_last_header_html"] = ""
-            await answer_callback_query(cq["id"], "", show_alert=False)
-            await _refresh_header_box(chat_id, user_id, sess, len(threads))
-            return True
-
-        if data == "ais_ai_clear_ask":
-            sess = ai_sessions.get(key)
-            target_id = (sess.get("header_msg_id") if sess else None) or msg_id
+            sess["last_btn_msg_id"] = msg_id
+            icon, mode_label = _mode_badge(sess.get("mode", "assistant"))
             await answer_callback_query(cq["id"], "", show_alert=False)
             await edit_message_text(
                 chat_id,
-                target_id,
-                "<blockquote>⚠️ <b>Clear Saved Chat Memory?</b></blockquote>\n<blockquote>This removes saved prompt threads for this chat and resets active mode to Assistant.</blockquote>",
+                msg_id,
+                (
+                    f"<blockquote>{icon} <b>{config.AI_NAME} • {mode_label}</b></blockquote>\n"
+                    f"<blockquote>┌─ 📝 Prompt: <code>{html.escape(sess.get('title') or 'New Chat')}</code>\n"
+                    f"├─ 🗂️ Saved Prompts: <code>{len(threads)}/{MAX_SAVED_THREADS}</code>\n"
+                    f"└─ 💡 Send your next message below!</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
+            )
+            return True
+
+        if data == "ais_ai_clear_ask":
+            await answer_callback_query(cq["id"], "", show_alert=False)
+            await _hide_buttons(chat_id, msg_id)
+            res = await send_message(
+                chat_id,
+                "<blockquote>⚠️ <b>Clear Saved Chat Memory?</b></blockquote>\n<blockquote>This removes all saved prompt threads for this chat and resets mode to Assistant (your nickname preference stays saved).</blockquote>",
                 parse_mode="HTML",
                 reply_markup={
                     "inline_keyboard": [
@@ -1331,6 +1328,9 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     ]
                 },
             )
+            sess = ai_sessions.setdefault(key, {"chat_id": int(chat_id), "user_id": int(user_id), "thread_id": uuid.uuid4().hex[:8], "title": "New Chat", "custom_title": False, "mode": "assistant", "mode_locked": False, "history": [], "last_btn_msg_id": None})
+            if res and res.get("ok"):
+                sess["last_btn_msg_id"] = res["result"]["message_id"]
             return True
 
         if data == "ais_ai_clear_ok":
@@ -1345,13 +1345,17 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     "mode": "assistant",
                     "mode_locked": False,
                     "history": [],
-                    "header_msg_id": sess.get("header_msg_id") or msg_id,
-                    "awaiting_rename": False,
-                    "_last_header_html": "",
+                    "last_btn_msg_id": msg_id,
                 }
             )
             await answer_callback_query(cq["id"], "🧹 Chat memory cleared!", show_alert=False)
-            await _refresh_header_box(chat_id, user_id, sess, 0)
+            await edit_message_text(
+                chat_id,
+                msg_id,
+                "<blockquote>🧹 <b>Chat Memory Cleared!</b></blockquote>\n<blockquote>All saved prompts and chat history have been removed.\nSend a new message to start fresh in Assistant Mode!</blockquote>",
+                parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
+            )
             return True
 
     return False
@@ -1382,25 +1386,6 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
             return False
 
         msg_id = msg["message_id"]
-
-        if sess.get("awaiting_rename"):
-            if cmd_head == "/cancel":
-                sess["awaiting_rename"] = False
-                threads = await _load_chat_threads(chat_id, user_id)
-                sess["_last_header_html"] = ""
-                await _refresh_header_box(chat_id, user_id, sess, len(threads))
-                return True
-            if raw_text:
-                updated = await _apply_rename(chat_id, user_id, sess, raw_text)
-                if updated:
-                    await send_message(
-                        chat_id,
-                        f"<blockquote>✏️ Prompt renamed to <code>{html.escape(updated)}</code></blockquote>",
-                        parse_mode="HTML",
-                        reply_to_message_id=msg_id,
-                    )
-                    return True
-
         sender = msg.get("from", {})
         media_parts = []
         clean_text = _sanitize_user_input(raw_text)
@@ -1463,13 +1448,24 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
 
         allowed, used, lim = await limit.check_and_consume(user_id, "ai")
         if not allowed:
-            await send_message(
+            old_btn_id = sess.get("last_btn_msg_id")
+            if old_btn_id:
+                asyncio.create_task(_hide_buttons(chat_id, old_btn_id))
+            res = await send_message(
                 chat_id,
                 f"<blockquote>⚠️ <b>Daily AI Chat Limit Reached ({used}/{lim})</b></blockquote>\n<blockquote>Please come back tomorrow!</blockquote>",
                 parse_mode="HTML",
+                reply_markup=_ai_three_buttons(),
                 reply_to_message_id=msg_id,
             )
+            if res and res.get("ok"):
+                sess["last_btn_msg_id"] = res["result"]["message_id"]
             return True
+
+        old_btn_id = sess.get("last_btn_msg_id")
+        sess["last_btn_msg_id"] = None
+        if old_btn_id:
+            asyncio.create_task(_hide_buttons(chat_id, old_btn_id))
 
         wait_res, threads, cached, prefs, quota, _ = await asyncio.gather(
             send_message(
@@ -1530,9 +1526,12 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         if not raw_reply:
             err_msg = f"<blockquote>⚠️ <b>{config.AI_NAME} is temporarily busy.</b> Please try again in a moment.</blockquote>"
             if wait_id:
-                await edit_message_text(chat_id, wait_id, err_msg, parse_mode="HTML")
+                await edit_message_text(chat_id, wait_id, err_msg, parse_mode="HTML", reply_markup=_ai_three_buttons())
+                sess["last_btn_msg_id"] = wait_id
             else:
-                await send_message(chat_id, err_msg, parse_mode="HTML", reply_to_message_id=msg_id)
+                er = await send_message(chat_id, err_msg, parse_mode="HTML", reply_markup=_ai_three_buttons(), reply_to_message_id=msg_id)
+                if er and er.get("ok"):
+                    sess["last_btn_msg_id"] = er["result"]["message_id"]
             return True
 
         reply_text = await _apply_pref_tags(user_id, raw_reply)
@@ -1545,24 +1544,34 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         if not sess.get("custom_title") and (sess.get("title") in ("", "New Chat")):
             sess["title"] = _sanitize_title(saved_user_entry, "New Chat")[:45]
 
-        threads = await _upsert_active_thread(chat_id, user_id, sess, threads)
+        await _upsert_active_thread(chat_id, user_id, sess, threads)
         await _record_followup_activity(chat_id, user_id, sess, is_user_msg=True)
-        asyncio.create_task(_refresh_header_box(chat_id, user_id, sess, len(threads)))
 
         icon, _ = _mode_badge(active_mode)
+        reply_kb = _ai_three_buttons()
         md_chunks = _split_markdown_chunks(reply_text, limit_len=3200)
+        latest_btn_id = None
         for idx, chunk in enumerate(md_chunks):
+            is_last = idx == len(md_chunks) - 1
             header = f"<blockquote>{icon} <b>{config.AI_NAME}</b></blockquote>\n" if idx == 0 else ""
             formatted = header + md_to_tg_html(chunk)
+            kb = reply_kb if is_last else None
 
             if idx == 0 and wait_id:
-                res = await edit_message_text(chat_id, wait_id, formatted, parse_mode="HTML")
+                res = await edit_message_text(chat_id, wait_id, formatted, parse_mode="HTML", reply_markup=kb)
                 if not res or not res.get("ok"):
-                    await edit_message_text(chat_id, wait_id, f"{config.AI_NAME}:\n\n{chunk[:3800]}", parse_mode="")
+                    res = await edit_message_text(chat_id, wait_id, f"{config.AI_NAME}:\n\n{chunk[:3800]}", parse_mode="", reply_markup=kb)
+                if is_last:
+                    latest_btn_id = wait_id
             else:
-                res = await send_message(chat_id, formatted, parse_mode="HTML", reply_to_message_id=msg_id)
+                res = await send_message(chat_id, formatted, parse_mode="HTML", reply_markup=kb, reply_to_message_id=msg_id)
                 if not res or not res.get("ok"):
-                    await send_message(chat_id, chunk[:3800], parse_mode="", reply_to_message_id=msg_id)
+                    res = await send_message(chat_id, chunk[:3800], parse_mode="", reply_markup=kb, reply_to_message_id=msg_id)
+                if is_last and res and res.get("ok"):
+                    latest_btn_id = res["result"]["message_id"]
+
+        if latest_btn_id:
+            sess["last_btn_msg_id"] = latest_btn_id
 
         return True
 
