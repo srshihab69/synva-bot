@@ -7,6 +7,7 @@ from aiohttp import web
 
 from core import config, database
 from core.telegram_api import close_session, format_uptime, init_session, tg_api
+from features.ai import chat as ai_chat
 from features.media.downloader import proxy_telegram_file
 from features.vault import web_views
 from router.dispatcher import process_update
@@ -117,6 +118,8 @@ async def on_startup(app: web.Application):
         logger.error("BOT_TOKEN environment variable is missing")
         return
 
+    ai_chat.start_proactive_loop()
+
     me = await tg_api("getMe")
     if me and me.get("ok") and me["result"].get("username"):
         config.bot_state["username"] = me["result"]["username"]
@@ -148,6 +151,7 @@ async def on_startup(app: web.Application):
 
 
 async def on_cleanup(app: web.Application):
+    await ai_chat.stop_proactive_loop()
     if _polling_task:
         _polling_task.cancel()
         try:
