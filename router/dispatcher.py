@@ -311,6 +311,26 @@ async def process_update(update: dict, host_url: str):
         if not await guard.require_verification(chat_id, user_id, reply_to_message_id=msg_id):
             return
 
+        if cmd in ("/girlfriend", "/boyfriend", "/assistant"):
+            await ai_chat.handle_mode_command(chat_id, msg, user_id, cmd)
+            return
+
+        if cmd == "/rename":
+            parts = text.split(None, 1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if await ai_chat.handle_rename_command(chat_id, msg, user_id, arg):
+                return
+
+        if cmd == "/checkin":
+            parts = text.split(None, 1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if await ai_chat.handle_checkin_command(chat_id, msg, user_id, arg):
+                return
+
+        if cmd == "/cancel" and (int(chat_id), int(user_id)) in ai_chat.ai_sessions:
+            if await ai_chat.handle_message(chat_id, msg, user_id, text):
+                return
+
         if cmd:
             await mode_manager.clear_all_modes(chat_id, user_id)
 
