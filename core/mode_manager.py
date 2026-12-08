@@ -22,9 +22,12 @@ async def clear_all_modes(chat_id: int, user_id: int):
     from features.media import audio_studio, image_studio, pdf_maker
     from features.vault import manager as vault_mgr
 
-    ai_sess = ai_chat.ai_sessions.pop(user_id, None)
-    if ai_sess and ai_sess.get("last_btn_msg_id"):
-        await _hide_buttons(chat_id, ai_sess["last_btn_msg_id"])
+    ai_sess = ai_chat.ai_sessions.pop((int(chat_id), int(user_id)), None)
+    if ai_sess:
+        await ai_chat._record_followup_activity(chat_id, user_id, ai_sess, exited=True)
+        btn_msg_id = ai_sess.get("header_msg_id") or ai_sess.get("last_btn_msg_id")
+        if btn_msg_id:
+            await _hide_buttons(chat_id, btn_msg_id)
 
     tts_sess = ai_voice.tts_sessions.pop(user_id, None)
     if tts_sess and tts_sess.get("prompt_msg_id"):
@@ -92,7 +95,7 @@ async def clear_all_modes(chat_id: int, user_id: int):
     vault_mgr.pending_pw_unlock.pop(user_id, None)
 
 
-def get_active_mode(user_id: int) -> str:
+def get_active_mode(user_id: int, chat_id: int | None = None) -> str:
     if not user_id:
         return ""
 
@@ -103,8 +106,12 @@ def get_active_mode(user_id: int) -> str:
     from features.media import audio_studio, image_studio, pdf_maker
     from features.vault import manager as vault_mgr
 
-    if user_id in ai_chat.ai_sessions:
+    if chat_id is not None:
+        if (int(chat_id), int(user_id)) in ai_chat.ai_sessions:
+            return "ai"
+    elif any(uid == int(user_id) for _, uid in ai_chat.ai_sessions):
         return "ai"
+
     if user_id in ai_voice.tts_sessions:
         return "tts"
     if user_id in ai_tr.tr_sessions and ai_tr.tr_sessions[user_id].get("target_lang"):
@@ -125,7 +132,7 @@ def get_active_mode(user_id: int) -> str:
 
 
 async def guard_active_mode(chat_id: int, msg_id: int, user_id: int) -> bool:
-    mode = get_active_mode(user_id)
+    mode = get_active_mode(user_id, chat_id=chat_id)
     if not mode:
         return False
 
