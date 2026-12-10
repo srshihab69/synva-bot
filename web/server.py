@@ -5,7 +5,7 @@ import time
 
 from aiohttp import web
 
-from core import config, database
+from core import config, database, user_client
 from core.telegram_api import close_session, format_uptime, init_session, tg_api
 from features.ai import chat as ai_chat
 from features.media.downloader import proxy_telegram_file
@@ -114,6 +114,16 @@ async def on_startup(app: web.Application):
     await database.load_initial_state()
     _stats_task = asyncio.create_task(periodic_stats_sync())
 
+    if config.is_user_client_configured():
+        try:
+            started = await user_client.start_user_client()
+            if not started:
+                logger.warning("User Client unavailable; continuing with Bot Client only")
+        except Exception as exc:
+            logger.warning("User Client startup failed: %s", redact_secret(str(exc)))
+    else:
+        logger.info("User Client credentials not configured; registration lookup disabled")
+
     if not config.BOT_TOKEN:
         logger.error("BOT_TOKEN environment variable is missing")
         return
@@ -164,6 +174,10 @@ async def on_cleanup(app: web.Application):
             await _stats_task
         except asyncio.CancelledError:
             pass
+    try:
+        await user_client.stop_user_client()
+    except Exception as exc:
+        logger.warning("User Client shutdown error: %s", redact_secret(str(exc)))
     await database.sync_stats()
     await close_session()
 
