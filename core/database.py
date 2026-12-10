@@ -19,6 +19,8 @@ _sa_token_cache = {
     "expires_at": 0.0,
 }
 
+_REG_MONTH_RE = re.compile(r"^(0[1-9]|1[0-2])\.\d{4}$")
+
 
 def fb_key(raw: str) -> str:
     return re.sub(r"[.$#\[\]/]", "_", str(raw))
@@ -26,6 +28,15 @@ def fb_key(raw: str) -> str:
 
 def is_db_enabled() -> bool:
     return bool(config.FIREBASE_DB_URL)
+
+
+def is_valid_registration_month(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("~") or cleaned.lower() in ("unavailable", "n/a", "none"):
+        return False
+    return bool(_REG_MONTH_RE.fullmatch(cleaned))
 
 
 def _get_service_account_token() -> str:
@@ -254,6 +265,123 @@ async def lookup_user_by_username(target: str) -> dict:
     return None
 
 
+def _cache_registration_month_memory(uid_int: int | None, username: str | None, reg_month: str) -> None:
+    if not is_valid_registration_month(reg_month):
+        return
+    clean_reg = reg_month.strip()
+    if uid_int and uid_int > 0:
+        config.registration_month_cache[f"id:{uid_int}"] = clean_reg
+    if isinstance(username, str) and username.strip():
+        uname_clean = username.lstrip("@").strip().lower()
+        if uname_clean:
+            config.registration_month_cache[f"u:{uname_clean}"] = clean_reg
+
+
+async def get_registration_month(user_id=None, username: str | None = None) -> str | None:
+    uid_int = None
+    if user_id is not None:
+        try:
+            parsed = int(user_id)
+            if parsed > 0:
+                uid_int = parsed
+        except Exception:
+            uid_int = None
+
+    uname_clean = None
+    if isinstance(username, str) and username.strip():
+        uname_clean = username.lstrip("@").strip().lower() or None
+
+    if uid_int:
+        cached = config.registration_month_cache.get(f"id:{uid_int}")
+        if is_valid_registration_month(cached):
+            return cached.strip()
+
+    if uname_clean:
+        cached = config.registration_month_cache.get(f"u:{uname_clean}")
+        if is_valid_registration_month(cached):
+            return cached.strip()
+
+    if not is_db_enabled():
+        return None
+
+    if uid_int is None and uname_clean:
+        resolved_uid = await fb_request("GET", f"usernames/{fb_key(uname_clean)}")
+        if resolved_uid:
+            try:
+                parsed = int(resolved_uid)
+                if parsed > 0:
+                    uid_int = parsed
+            except Exception:
+                uid_int = None
+
+    if uid_int is None:
+        return None
+
+    data = await fb_request("GET", f"registration_months/{fb_key(uid_int)}")
+    if isinstance(data, dict):
+        reg = data.get("registration_month")
+        if is_valid_registration_month(reg):
+            clean_reg = reg.strip()
+            _cache_registration_month_memory(uid_int, data.get("username") or uname_clean, clean_reg)
+            return clean_reg
+
+    return None
+
+
+async def save_registration_month(user_id=None, registration_month: str | None = None, username: str | None = None) -> bool:
+    if not is_valid_registration_month(registration_month):
+        return False
+
+    clean_reg = registration_month.strip()
+    uid_int = None
+    if user_id is not None:
+        try:
+            parsed = int(user_id)
+            if parsed > 0:
+                uid_int = parsed
+        except Exception:
+            uid_int = None
+
+    uname_clean = None
+    if isinstance(username, str) and username.strip():
+        uname_clean = username.lstrip("@").strip().lower() or None
+
+    if uid_int is None and uname_clean:
+        prof = await lookup_user_by_username(uname_clean)
+        if prof and (prof.get("id") or prof.get("user_id")):
+            try:
+                parsed = int(prof.get("id") or prof.get("user_id"))
+                if parsed > 0:
+                    uid_int = parsed
+            except Exception:
+                uid_int = None
+
+    existing_mem = None
+    if uid_int:
+        existing_mem = config.registration_month_cache.get(f"id:{uid_int}")
+    elif uname_clean:
+        existing_mem = config.registration_month_cache.get(f"u:{uname_clean}")
+
+    _cache_registration_month_memory(uid_int, uname_clean, clean_reg)
+
+    if uid_int is None or not is_db_enabled():
+        return True
+
+    if is_valid_registration_month(existing_mem) and existing_mem.strip() == clean_reg:
+        return True
+
+    payload = {
+        "id": uid_int,
+        "registration_month": clean_reg,
+        "updated_at": int(time.time()),
+    }
+    if uname_clean:
+        payload["username"] = uname_clean
+
+    await fb_request("PUT", f"registration_months/{fb_key(uid_int)}", payload)
+    return True
+
+
 async def save_media(key: str, media_obj: dict):
     config.media_store[key] = media_obj
     if is_db_enabled():
@@ -312,10 +440,11 @@ async def load_initial_state():
         logger.info("FIREBASE_DB_URL not set; running with in-memory storage")
         return
 
-    bot_users_data, saved_data, stats_data = await asyncio.gather(
+    bot_users_data, saved_data, stats_data, reg_months_data = await asyncio.gather(
         fb_request("GET", "bot_users"),
         fb_request("GET", "saved_profiles"),
         fb_request("GET", "stats/counters"),
+        fb_request("GET", "registration_months"),
     )
 
     if isinstance(saved_data, dict):
@@ -327,6 +456,17 @@ async def load_initial_state():
         for _, u_obj in bot_users_data.items():
             if isinstance(u_obj, dict):
                 cache_user_memory(u_obj, is_registered=True)
+
+    if isinstance(reg_months_data, dict):
+        for _, r_obj in reg_months_data.items():
+            if isinstance(r_obj, dict):
+                reg_val = r_obj.get("registration_month")
+                if is_valid_registration_month(reg_val):
+                    try:
+                        uid_val = int(r_obj.get("id")) if r_obj.get("id") else None
+                    except Exception:
+                        uid_val = None
+                    _cache_registration_month_memory(uid_val, r_obj.get("username"), reg_val)
 
     logger.info(
         "Loaded %d registered users and %d total cached profiles",
