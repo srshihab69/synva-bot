@@ -7,6 +7,10 @@ import re
 import time
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+_raw_api_id = os.environ.get("API_ID", "").strip()
+API_ID = int(_raw_api_id) if _raw_api_id.isdigit() else 0
+API_HASH = os.environ.get("API_HASH", "").strip()
+USER_SESSION = os.environ.get("USER_SESSION", "").strip()
 RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 APP_URL = os.environ.get("APP_URL", "").strip()
 PORT = int(os.environ.get("PORT", 3000))
@@ -38,6 +42,11 @@ VOICE_NAME = "Synva Voice"
 MAX_MEDIA_ITEMS = int(os.environ.get("MAX_MEDIA_ITEMS", 2000))
 MAX_UPLOAD_MB = 45
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
+
+def is_user_client_configured() -> bool:
+    return bool(API_ID > 0 and API_HASH and USER_SESSION)
+
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip() or (
     hashlib.sha256(f"synva:{BOT_TOKEN}".encode("utf-8")).hexdigest()[:48]
@@ -72,6 +81,7 @@ class LRUMediaStore(OrderedDict):
 media_store = LRUMediaStore(MAX_MEDIA_ITEMS)
 yt_search_cache = LRUMediaStore(300)
 tts_cache = LRUMediaStore(300)
+registration_month_cache = LRUMediaStore(5000)
 active_users = set()
 username_cache = {}
 user_id_cache = {}
@@ -105,6 +115,8 @@ def redact_secret(text: str) -> str:
         GEMINI_API_KEY,
         GROQ_API_KEY,
         BACKUP_AI_KEY,
+        API_HASH,
+        USER_SESSION,
     ):
         if secret:
             out = out.replace(secret, "[REDACTED]")
