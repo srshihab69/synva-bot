@@ -11,3 +11,5 @@ pypdf>=5.0.0
 fpdf2>=2.8.0
 uharfbuzz>=0.39.0
 pypdfium2>=4.30.0
+pyrofork>=2.3.69
+tgcrypto>=1.2.5
