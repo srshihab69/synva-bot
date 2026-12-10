@@ -4,7 +4,7 @@ import json
 import re
 import secrets
 
-from core import config, database
+from core import config, database, user_client
 from core.telegram_api import (
     copy_button,
     reply_params,
@@ -61,6 +61,48 @@ def estimate_reg_date(uid) -> str:
     year = int(val)
     month_idx = min(11, max(0, int((val - year) * 12)))
     return f"~{months[month_idx]} {year}"
+
+
+async def resolve_registration_month(
+    user_id=None,
+    username: str | None = None,
+    is_bot: bool | None = None,
+) -> str | None:
+    if is_bot:
+        return None
+
+    uid_int = None
+    if user_id is not None:
+        try:
+            parsed = int(user_id)
+            if parsed > 0:
+                uid_int = parsed
+        except Exception:
+            uid_int = None
+
+    clean_uname = username.lstrip("@").strip() if isinstance(username, str) and username.strip() else None
+
+    cached_reg = await database.get_registration_month(user_id=uid_int, username=clean_uname)
+    if database.is_valid_registration_month(cached_reg):
+        return cached_reg
+
+    if not user_client.is_user_client_ready():
+        return None
+
+    target = clean_uname or uid_int
+    if not target:
+        return None
+
+    reg_month = await user_client.get_registration_month(target, is_bot=is_bot, timeout=8.0)
+    if database.is_valid_registration_month(reg_month):
+        await database.save_registration_month(
+            user_id=uid_int,
+            registration_month=reg_month,
+            username=clean_uname,
+        )
+        return reg_month.strip()
+
+    return None
 
 
 def extract_utf16_entity(text: str, offset: int, length: int) -> str:
@@ -170,7 +212,8 @@ def format_profile_card(title: str, profile: dict) -> tuple:
     ctype = (profile.get("type") or "private").title()
     prem = profile.get("is_premium")
     prem_str = "✅" if prem is True else ("❌" if prem is False else "🔒 Private")
-    est_reg = profile.get("est_reg") or estimate_reg_date(uid)
+    raw_reg = profile.get("registration_month")
+    reg_display = raw_reg.strip() if database.is_valid_registration_month(raw_reg) else "Unavailable"
 
     name_html = (
         f'<a href="https://t.me/{html.escape(username, quote=True)}">{html.escape(full_name)}</a>'
@@ -197,7 +240,7 @@ def format_profile_card(title: str, profile: dict) -> tuple:
             f"├─ 🏷️ User: {uname_display}\n"
             f"├─ 🌐 Lang: <code>{html.escape(str(lang))}</code>\n"
             f"├─ ⭐ Prem: {prem_str}{bio_line}\n"
-            f"└─ 📅 Est. Reg: <code>{html.escape(est_reg)}</code></blockquote>"
+            f"└─ 📅 Registration: <code>{html.escape(reg_display)}</code></blockquote>"
         )
 
     buttons = []
@@ -387,7 +430,6 @@ async def handle_my_command(chat_id: int, msg_id: int, sender: dict):
     full_name = f"{sender.get('first_name', '')} {sender.get('last_name', '')}".strip()
     uname = f"@{html.escape(sender['username'])}" if sender.get("username") else "N/A"
     lang = html.escape(sender.get("language_code") or "N/A")
-    est_reg = estimate_reg_date(sender.get("id"))
     buttons = []
     c_btn = copy_button("Copy My ID", str(sender.get("id", "")))
     if c_btn:
@@ -401,8 +443,7 @@ async def handle_my_command(chat_id: int, msg_id: int, sender: dict):
             f"├─ 👤 Name: <code>{html.escape(full_name)}</code>\n"
             f"├─ 🏷️ User: {uname}\n"
             f"├─ 🌐 Lang: <code>{lang}</code>\n"
-            f"├─ ⭐ Prem: {'✅' if sender.get('is_premium') else '❌'}\n"
-            f"└─ 📅 Est. Reg: <code>{est_reg}</code></blockquote>"
+            f"└─ ⭐ Prem: {'✅' if sender.get('is_premium') else '❌'}</blockquote>"
         ),
         parse_mode="HTML",
         reply_markup={"inline_keyboard": buttons},
@@ -426,8 +467,7 @@ async def handle_info_command(chat_id: int, msg_id: int, msg: dict):
         f"├─ 🏷️ User: {t_user}\n"
         f"├─ 🌐 Lang: <code>{t_lang}</code>\n"
         f"├─ 🤖 Bot: {'✅' if t_from.get('is_bot') else '❌'}\n"
-        f"├─ ⭐ Prem: {'✅' if t_from.get('is_premium') else '❌'}\n"
-        f"└─ 📅 Est. Reg: <code>{estimate_reg_date(t_id)}</code></blockquote>"
+        f"└─ ⭐ Prem: {'✅' if t_from.get('is_premium') else '❌'}</blockquote>"
     )
     if fwd_block:
         info_text = fwd_block + info_text
@@ -478,6 +518,14 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
         r_user = r_msg.get("from", {})
         ruid = r_user.get("id", "N/A")
         rname = html.escape(r_user.get("first_name", "User"))
+        reg_month = None
+        if not r_user.get("is_bot"):
+            reg_month = await resolve_registration_month(
+                user_id=ruid,
+                username=r_user.get("username"),
+                is_bot=bool(r_user.get("is_bot")),
+            )
+        reg_display = reg_month if database.is_valid_registration_month(reg_month) else "Unavailable"
         buttons = []
         c_btn = copy_button("Copy ID", str(ruid))
         if c_btn:
@@ -489,7 +537,7 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
                 f"<blockquote>🆔 <b>Sender ID</b></blockquote>\n"
                 f"<blockquote>┌─ 🆔 User ID: <code>{ruid}</code>\n"
                 f"├─ 👤 Name: <code>{rname}</code>\n"
-                f"└─ 📅 Est. Reg: <code>{estimate_reg_date(ruid)}</code></blockquote>"
+                f"└─ 📅 Registration: <code>{html.escape(reg_display)}</code></blockquote>"
             ),
             parse_mode="HTML",
             reply_markup={"inline_keyboard": buttons},
@@ -508,6 +556,17 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
             await database.save_user(merged_profile)
 
         if merged_profile and (merged_profile.get("id") or merged_profile.get("user_id")):
+            ctype = (merged_profile.get("type") or "private").lower()
+            is_bot = merged_profile.get("is_bot")
+            if ctype == "private" and not is_bot:
+                reg_month = await resolve_registration_month(
+                    user_id=merged_profile.get("id") or merged_profile.get("user_id"),
+                    username=merged_profile.get("username") or target,
+                    is_bot=is_bot,
+                )
+                if reg_month:
+                    merged_profile["registration_month"] = reg_month
+
             card, buttons = format_profile_card("Lookup Result", merged_profile)
             photo_id = merged_profile.get("photo_id")
             if photo_id:
@@ -599,7 +658,6 @@ async def handle_shared_users(chat_id: int, msg_id: int, msg: dict):
             "is_bot": existing.get("is_bot"),
             "bio": bio,
             "photo_id": photo_id,
-            "est_reg": estimate_reg_date(shared_user_id),
             "type": "private",
         }
 
@@ -964,6 +1022,16 @@ async def handle_media_and_entities_inspection(
                     await database.save_user(merged)
 
                 if merged and (merged.get("id") or merged.get("user_id")):
+                    ctype = (merged.get("type") or "private").lower()
+                    is_bot = merged.get("is_bot")
+                    if ctype == "private" and not is_bot:
+                        reg_month = await resolve_registration_month(
+                            user_id=merged.get("id") or merged.get("user_id"),
+                            username=merged.get("username") or target,
+                            is_bot=is_bot,
+                        )
+                        if reg_month:
+                            merged["registration_month"] = reg_month
                     found_profiles.append((target, merged))
                 else:
                     failed_targets.append(target)
@@ -1005,8 +1073,13 @@ async def handle_media_and_entities_inspection(
                 lang = prof.get("language_code") or "N/A"
                 prem_val = prof.get("is_premium")
                 prem_str = "✅" if prem_val is True else ("❌" if prem_val is False else "🔒 Private")
-                est_reg = prof.get("est_reg") or estimate_reg_date(uid)
-                extra_line = f"📌 Type: <code>{html.escape(ctype)}</code>" if ctype.lower() != "private" else f"🌐 Lang: <code>{html.escape(str(lang))}</code> • ⭐ Prem: {prem_str} • 📅 <code>{est_reg}</code>"
+                raw_reg = prof.get("registration_month")
+                reg_display = raw_reg.strip() if database.is_valid_registration_month(raw_reg) else "Unavailable"
+                extra_line = (
+                    f"📌 Type: <code>{html.escape(ctype)}</code>"
+                    if ctype.lower() != "private"
+                    else f"🌐 Lang: <code>{html.escape(str(lang))}</code> • ⭐ Prem: {prem_str}\n📅 Registration: <code>{html.escape(reg_display)}</code>"
+                )
                 lookup_blocks.append(
                     f"👤 <b>{html.escape(full_n)}</b>\n"
                     f"🆔 ID: <code>{uid}</code> • 🏷️ {html.escape(target)}\n"
